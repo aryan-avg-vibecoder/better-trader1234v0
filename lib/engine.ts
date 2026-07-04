@@ -281,9 +281,104 @@ export async function parseWithAI(
     const raw = completion.choices[0]?.message?.content ?? "";
     if (!raw) return null;
     return extractTradeJson(raw);
-  } catch {
+  } catch (err) {
+    console.error("parseWithAI: OpenRouter call failed", err);
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Offline fallback parser — regex/heuristics, no network. Ported from the CC
+// prototype's localParse. Used only when OpenRouter is unreachable (free-tier
+// models rate-limit and drop intermittently) so journaling never goes down
+// with it. Best-effort: standard phrasings parse fine, unusual ones may not.
+// ---------------------------------------------------------------------------
+
+const KNOWN_SETUPS = [
+  "pin break", "breakout fade", "breakdown", "breakout", "reversal", "momentum",
+  "gap fade", "pullback", "trend", "support", "resistance", "vwap", "orb",
+  "straddle", "strangle", "scalp", "fade",
+];
+
+export function localParse(text: string): TradeRecord {
+  const t = " " + String(text).toLowerCase().replace(/,/g, "") + " ";
+  const toNum = (s: string | null | undefined): number | null => (s == null ? null : parseFloat(s));
+
+  let instrument: string | null = null;
+  if (/bank\s*nifty/.test(t)) instrument = "BANKNIFTY";
+  else if (/fin\s*nifty/.test(t)) instrument = "FINNIFTY";
+  else if (/sensex/.test(t)) instrument = "SENSEX";
+  else if (/nifty/.test(t)) instrument = "NIFTY";
+
+  let option_type: OptionType | null = null;
+  if (/\bfut\b|future/.test(t)) option_type = "FUT";
+  else if (/\bce\b|\bcall\b/.test(t)) option_type = "CE";
+  else if (/\bpe\b|\bput\b/.test(t)) option_type = "PE";
+
+  if (!instrument && option_type) {
+    const raw = String(text).match(/\b([A-Z]{3,})\b/);
+    if (raw && !["CE", "PE", "FUT"].includes(raw[1])) instrument = raw[1];
+  }
+
+  // Opening side = whichever action verb appears first ("bought ... sold at"
+  // is a buy whose exit happened via selling, and vice versa for shorts).
+  const buyIdx = t.search(/\b(bought|buy|long|entered)\b/);
+  const sellIdx = t.search(/\b(sold|sell|short|shorted|wrote)\b/);
+  let side: Side | null = null;
+  if (buyIdx !== -1 && (sellIdx === -1 || buyIdx < sellIdx)) side = "buy";
+  else if (sellIdx !== -1) side = "sell";
+
+  let lots: number | null = null;
+  const lm = t.match(/(\d+(?:\.\d+)?)\s*lots?\b/);
+  if (lm) lots = toNum(lm[1]);
+
+  let strike: number | null = null;
+  if (option_type !== "FUT") {
+    const sm = t.match(/\b(\d{4,6})\b/);
+    if (sm) strike = parseInt(sm[1], 10);
+  }
+
+  const firstNumAfter = (keywords: string): number | null => {
+    const re = new RegExp("(?:" + keywords + ")\\b[^\\d]{0,8}(\\d+(?:\\.\\d+)?)(?!\\s*lots?\\b)", "g");
+    const m = re.exec(t);
+    return m ? toNum(m[1]) : null;
+  };
+  const entry = firstNumAfter("\\bat|\\bentry|\\bentered|\\benter|\\bin|\\bbought|\\bbuy|\\blong");
+  const exit = firstNumAfter("\\bexit|\\bexited|\\bout|\\bcovered|\\bbooked|\\bsquared|\\bclosed?|\\bcover|\\bsold");
+
+  let stated_pnl: number | null = null;
+  const km = t.match(/(-?\d+(?:\.\d+)?)\s*k\b/);
+  if (km) {
+    stated_pnl = parseFloat(km[1]) * 1000;
+  } else {
+    const rm = t.match(/(?:lost|loss|made|profit|gain|booked|pnl|p&l|down|up)\D{0,6}(\d{3,7})/);
+    if (rm) stated_pnl = parseFloat(rm[1]);
+  }
+  if (stated_pnl != null && stated_pnl > 0 && /\b(lost|loss|down|red|-)\b/.test(t)) {
+    stated_pnl = -stated_pnl;
+  }
+
+  let conviction: number | null = null;
+  const cm = t.match(/conviction\s*(?:of\s*)?(\d{1,2})/);
+  if (cm) conviction = Math.min(10, parseInt(cm[1], 10));
+
+  let plan_adherent: boolean | null = null;
+  if (/stuck to|followed (?:the |my )?plan|as planned|plan adher|disciplin/.test(t)) plan_adherent = true;
+  else if (/broke (?:the |my )?plan|didn'?t follow|against (?:the |my )?plan|fomo|revenge|no plan/.test(t)) plan_adherent = false;
+
+  let setup: string | null = null;
+  for (const s of KNOWN_SETUPS) {
+    if (t.includes(s)) { setup = s; break; }
+  }
+
+  const is_trade =
+    (entry != null && exit != null) ||
+    (instrument != null && option_type != null && (entry != null || exit != null || stated_pnl != null));
+
+  return {
+    instrument, strike, option_type, side, lots, entry, exit,
+    stated_pnl, setup, conviction, plan_adherent, notes: null, is_trade,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -550,9 +645,18 @@ export async function handleMessage(text: string, ctx: ConversationContext): Pro
     return { reply: JOURNAL_ONLY_REPLY, pendingTrade: clearsPending };
   }
 
-  const parsed = await parseWithAI(trimmed, ctx.memory);
+  let parsed = await parseWithAI(trimmed, ctx.memory);
   if (!parsed) {
-    return { reply: PARSER_UNAVAILABLE_REPLY };
+    // OpenRouter is down or rate-limited. Fall back to the offline regex
+    // parser, but only trust it when it actually sees a trade — otherwise
+    // keep the honest "parser unavailable" reply rather than misfiling a
+    // message the regexes couldn't read.
+    const fallback = localParse(trimmed);
+    if (!fallback.is_trade) {
+      return { reply: PARSER_UNAVAILABLE_REPLY };
+    }
+    console.warn("handleMessage: AI parser unavailable, used local fallback parser");
+    parsed = fallback;
   }
 
   if (!parsed.is_trade) {
