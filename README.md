@@ -1,0 +1,147 @@
+# Better Trader · Journal Coach
+
+A WhatsApp trading-journal agent for Indian options/futures traders. A trader texts a trade in plain
+language → it's parsed, sanity-checked against the live market, logged to Supabase, and confirmed back
+on WhatsApp. Pre-market and post-market nudges and weekly scorecards go out on a schedule, and a
+dashboard shows every trader's conversation and journal in real time.
+
+**This is a journal, not a tips bot.** It never gives buy/sell calls, price targets, or market views —
+see `lib/engine.ts` for where that's enforced in code.
+
+## Stack
+
+- Next.js 16 (App Router, TypeScript), Tailwind CSS
+- Supabase (Postgres + Realtime)
+- OpenRouter (`google/gemini-2.5-flash`) for trade parsing, via the OpenAI SDK
+- Yahoo Finance (unauthenticated chart endpoint) for live index levels
+- Meta WhatsApp Cloud API (direct, no Twilio/BSP)
+- Vercel Cron for the scheduled nudges/scorecard
+
+## Project layout
+
+```
+lib/engine.ts               all domain logic — parsing, validation, P&L, confirmations, nudges (single source of truth)
+lib/whatsapp.ts              Meta Graph API send helper
+lib/supabase.ts               browser (anon) + server (service-role) Supabase clients
+lib/calendar.ts                 stub for the weekly-review Google Meet invite (not implemented — see TODO)
+lib/istDates.ts                  IST day/week boundary helpers for the cron routes
+lib/cronAuth.ts                   shared CRON_SECRET check
+app/api/webhook/                   Meta webhook (GET verify, POST receive)
+app/api/cron/                       premarket / postmarket / scorecard routes
+app/api/conversations/               dashboard REST API
+app/                                   dashboard UI (Sidebar, ChatPanel, JournalPanel)
+supabase/migrations/                    SQL schema (see below — apply manually)
+```
+
+## 1. Install
+
+```bash
+npm install
+cp .env.example .env.local
+```
+
+Fill in `.env.local`:
+
+| Variable | Where to get it |
+|---|---|
+| `WHATSAPP_VERIFY_TOKEN` | any string you choose — used in step 4 |
+| `WHATSAPP_ACCESS_TOKEN` | Meta App → WhatsApp → API Setup → a **permanent** System User token (not the 24h temporary one) |
+| `WHATSAPP_PHONE_NUMBER_ID` | Meta App → WhatsApp → API Setup |
+| `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Supabase project → Settings → API |
+| `SUPABASE_SERVICE_ROLE_KEY` | Supabase project → Settings → API (server-only — never expose to the browser) |
+| `OPENROUTER_API_KEY` | https://openrouter.ai — keys page |
+| `CRON_SECRET` | any random string, e.g. `openssl rand -hex 32` |
+
+## 2. Database
+
+No Supabase MCP server was configured in this environment, so the schema wasn't applied automatically.
+Run `supabase/migrations/0001_init.sql` against your project — either paste it into the Supabase SQL
+editor, or with the CLI:
+
+```bash
+supabase link --project-ref <your-project-ref>
+supabase db push
+```
+
+This creates `conversations`, `messages`, `trades`, enables Realtime on all three, and turns on RLS with
+a read-only policy for the `anon` key (the dashboard's browser client uses `anon` for Realtime
+subscriptions; every write goes through a server route using the service-role key, which bypasses RLS).
+
+## 3. Run locally + expose via ngrok
+
+```bash
+npm run dev        # localhost:3000
+ngrok http 3000     # in a second terminal
+```
+
+Take the `https://xxxx.ngrok-free.app` URL from ngrok — you'll need it for the webhook.
+
+## 4. Configure the Meta webhook
+
+In your Meta App → WhatsApp → Configuration:
+
+- **Callback URL**: `https://xxxx.ngrok-free.app/api/webhook`
+- **Verify token**: whatever you set as `WHATSAPP_VERIFY_TOKEN`
+- Click **Verify and save** (this triggers the `GET` handler)
+- Subscribe to the **messages** webhook field
+
+Test the webhook locally before touching a real number:
+
+```bash
+curl -X POST http://localhost:3000/api/webhook \
+  -H "Content-Type: application/json" \
+  -d '{
+    "object": "whatsapp_business_account",
+    "entry": [{
+      "changes": [{
+        "value": {
+          "messages": [{
+            "from": "919876543210",
+            "type": "text",
+            "text": { "body": "sold 2 lots BANKNIFTY 48000 CE at 210, covered at 150, lost 13k" },
+            "timestamp": "1234567890",
+            "id": "wamid.test1"
+          }],
+          "contacts": [{ "profile": { "name": "Test Trader" }, "wa_id": "919876543210" }]
+        }
+      }]
+    }]
+  }'
+```
+
+Check the `conversations`/`messages`/`trades` tables in Supabase, and the dashboard at `localhost:3000`.
+
+## 5. Deploy
+
+```bash
+vercel deploy
+```
+
+Set the same env vars in the Vercel project settings, then re-point the Meta webhook Callback URL at the
+production domain. `vercel.json` already declares the three cron schedules (all IST, expressed in UTC):
+
+- `30 3 * * 1-5` → 9:00 AM IST pre-market nudge
+- `45 9 * * 1-5` → 3:15 PM IST post-market nudge
+- `30 12 * * 0` → Sunday 6:00 PM IST weekly scorecard
+
+Vercel automatically sends `Authorization: Bearer $CRON_SECRET` on cron-triggered requests, which is what
+`lib/cronAuth.ts` checks for. Confirm they're firing under Vercel → Project → Cron Jobs → logs.
+
+## Notes / known gaps
+
+- **Lot sizes and Yahoo symbols** (`lib/engine.ts`) are hard-coded and NSE revises lot sizes periodically —
+  re-verify against the current circular before relying on this for real trading decisions.
+- **FINNIFTY** on Yahoo is less reliable than the other indices; `fetchSpot` degrades gracefully (returns
+  `null`, market-band validation is skipped) rather than blocking a trade.
+- **Google Meet invites** for the weekly review (`lib/calendar.ts`) are a stub — the interface exists but
+  Google OAuth isn't wired up.
+- **Business-initiated nudges** outside the 24h customer-service window are skipped, not sent via an
+  approved template — no WhatsApp message template has been submitted/approved in this build.
+- The webhook processes messages synchronously within the request (no queue); Meta's `whatsapp_msg_id`
+  uniqueness constraint makes retries safe if a request ever runs long.
+
+## Build
+
+```bash
+npm run build
+```

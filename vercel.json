@@ -1,0 +1,7 @@
+{
+  "crons": [
+    { "path": "/api/cron/premarket", "schedule": "30 3 * * 1-5" },
+    { "path": "/api/cron/postmarket", "schedule": "45 9 * * 1-5" },
+    { "path": "/api/cron/scorecard", "schedule": "30 12 * * 0" }
+  ]
+}
