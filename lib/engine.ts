@@ -1,3 +1,4 @@
+import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 
 // ---------------------------------------------------------------------------
@@ -179,6 +180,20 @@ function openrouterClient(): OpenAI {
   });
 }
 
+// Same model + max_tokens the CC prototype pins for this parse task.
+const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001";
+
+function anthropicClient(): Anthropic {
+  return new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+}
+
+function anthropicText(msg: Anthropic.Message): string {
+  return msg.content
+    .filter((block): block is Anthropic.TextBlock => block.type === "text")
+    .map((block) => block.text)
+    .join("");
+}
+
 const PARSE_SYSTEM_PROMPT = `You are a strict JSON extraction engine for an Indian options/futures trading journal called Better Trader.
 Given a WhatsApp message from a trader, extract ONLY the following JSON object — no prose, no markdown, no code fences:
 
@@ -261,30 +276,69 @@ function extractTradeJson(raw: string): TradeRecord | null {
   return null;
 }
 
+function parseSystemPrompt(memory: Record<string, unknown>): string {
+  return (
+    PARSE_SYSTEM_PROMPT +
+    (Object.keys(memory).length
+      ? `\n\nTrader context (for disambiguation only): ${JSON.stringify(memory)}`
+      : "")
+  );
+}
+
+async function parseWithClaude(
+  text: string,
+  memory: Record<string, unknown>
+): Promise<TradeRecord | null> {
+  const msg = await anthropicClient().messages.create({
+    model: ANTHROPIC_MODEL,
+    max_tokens: 1000,
+    temperature: 0,
+    system: parseSystemPrompt(memory),
+    messages: [{ role: "user", content: text }],
+  });
+  const raw = anthropicText(msg);
+  if (!raw) return null;
+  return extractTradeJson(raw);
+}
+
+async function parseWithOpenRouter(
+  text: string,
+  memory: Record<string, unknown>
+): Promise<TradeRecord | null> {
+  const completion = await openrouterClient().chat.completions.create({
+    model: process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash",
+    messages: [
+      { role: "system", content: parseSystemPrompt(memory) },
+      { role: "user", content: text },
+    ],
+    temperature: 0,
+  });
+  const raw = completion.choices[0]?.message?.content ?? "";
+  if (!raw) return null;
+  return extractTradeJson(raw);
+}
+
+// Provider chain: Anthropic (if ANTHROPIC_API_KEY is set) → OpenRouter → null.
+// A null return sends handleMessage to the offline localParse fallback.
 export async function parseWithAI(
   text: string,
   memory: Record<string, unknown> = {}
 ): Promise<TradeRecord | null> {
-  try {
-    const client = openrouterClient();
-    const completion = await client.chat.completions.create({
-      model: process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash",
-      messages: [
-        { role: "system", content: PARSE_SYSTEM_PROMPT },
-        ...(Object.keys(memory).length
-          ? [{ role: "system" as const, content: `Trader context (for disambiguation only): ${JSON.stringify(memory)}` }]
-          : []),
-        { role: "user", content: text },
-      ],
-      temperature: 0,
-    });
-    const raw = completion.choices[0]?.message?.content ?? "";
-    if (!raw) return null;
-    return extractTradeJson(raw);
-  } catch (err) {
-    console.error("parseWithAI: OpenRouter call failed", err);
-    return null;
+  if (process.env.ANTHROPIC_API_KEY) {
+    try {
+      return await parseWithClaude(text, memory);
+    } catch (err) {
+      console.error("parseWithAI: Anthropic call failed, trying OpenRouter", err);
+    }
   }
+  if (process.env.OPENROUTER_API_KEY) {
+    try {
+      return await parseWithOpenRouter(text, memory);
+    } catch (err) {
+      console.error("parseWithAI: OpenRouter call failed", err);
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -769,29 +823,50 @@ export function postMarketNudge(dayStats: { count: number; netPnl: number; winRa
 
 const DEFAULT_COACHING_LINE = "Consistent journaling is the edge — keep logging every trade, win or lose.";
 
+const COACH_SYSTEM_PROMPT =
+  "You are a trading journal coach. Given a trader's weekly stats and history, write ONE short, specific, honest coaching line (max 30 words) about their own behavior/discipline. Never give market predictions or buy/sell advice.";
+
 export async function generateCoachingLine(
   memory: Record<string, unknown>,
   trades: LoggedTradeRow[]
 ): Promise<string> {
-  try {
-    const client = openrouterClient();
-    const summary = journalSummary(trades);
-    const completion = await client.chat.completions.create({
-      model: process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash",
-      messages: [
-        {
-          role: "system",
-          content:
-            "You are a trading journal coach. Given a trader's weekly stats and history, write ONE short, specific, honest coaching line (max 30 words) about their own behavior/discipline. Never give market predictions or buy/sell advice.",
-        },
-        { role: "user", content: JSON.stringify({ memory, weekSummary: summary, trades }) },
-      ],
-      temperature: 0.4,
-    });
-    return completion.choices[0]?.message?.content?.trim() || DEFAULT_COACHING_LINE;
-  } catch {
-    return DEFAULT_COACHING_LINE;
+  const summary = journalSummary(trades);
+  const userContent = JSON.stringify({ memory, weekSummary: summary, trades });
+
+  if (process.env.ANTHROPIC_API_KEY) {
+    try {
+      const msg = await anthropicClient().messages.create({
+        model: ANTHROPIC_MODEL,
+        max_tokens: 1000,
+        temperature: 0.4,
+        system: COACH_SYSTEM_PROMPT,
+        messages: [{ role: "user", content: userContent }],
+      });
+      const line = anthropicText(msg).trim();
+      if (line) return line;
+    } catch (err) {
+      console.error("generateCoachingLine: Anthropic call failed, trying OpenRouter", err);
+    }
   }
+
+  if (process.env.OPENROUTER_API_KEY) {
+    try {
+      const completion = await openrouterClient().chat.completions.create({
+        model: process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash",
+        messages: [
+          { role: "system", content: COACH_SYSTEM_PROMPT },
+          { role: "user", content: userContent },
+        ],
+        temperature: 0.4,
+      });
+      const line = completion.choices[0]?.message?.content?.trim();
+      if (line) return line;
+    } catch (err) {
+      console.error("generateCoachingLine: OpenRouter call failed", err);
+    }
+  }
+
+  return DEFAULT_COACHING_LINE;
 }
 
 export function buildScorecardMessage(name: string | null, stats: JournalStats, coachingLine: string): string {
