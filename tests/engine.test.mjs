@@ -79,6 +79,13 @@ test("localParse: 'bought … sold at' keeps the opening side = buy", () => {
   assert.equal(r.exit, 95);
 });
 
+test("localParse: short closed with 'bought back' maps entry/exit correctly", () => {
+  const r = localParse("shorted 1 lot nifty 24000 ce at 130, bought back 90");
+  assert.equal(r.side, "sell");
+  assert.equal(r.entry, 130);
+  assert.equal(r.exit, 90);
+});
+
 test("looksLikeQuestion: tips question yes, trade message no", () => {
   assert.equal(looksLikeQuestion("should i buy nifty tomorrow?"), true);
   assert.equal(looksLikeQuestion("bought 2 lots nifty 24300 ce at 120, exited 150"), false);
@@ -224,6 +231,17 @@ test("handleMessage: unparseable non-trade with no AI available says parser unav
   const res = await handleMessage("hello there my friend", freshCtx());
   assert.match(res.reply, /Couldn't reach the parser/);
   assert.equal(res.tradeToLog, undefined);
+});
+
+test("handleMessage: offline-fallback parse is flagged in the reply, never silent", async () => {
+  // No AI keys in this suite, so any parsed trade came from localParse — the
+  // reply must say so instead of masquerading as a Claude parse.
+  const res = await handleMessage(
+    `bought 2 lots NIFTY ${niftyStrike()} CE at 120, exited at 150`,
+    freshCtx()
+  );
+  assert.ok(res.tradeToLog);
+  assert.match(res.reply, /Smart parser was unreachable/);
 });
 
 // ---------------------------------------------------------------------------

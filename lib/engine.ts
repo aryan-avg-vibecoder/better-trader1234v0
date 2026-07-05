@@ -1,5 +1,4 @@
 import Anthropic from "@anthropic-ai/sdk";
-import OpenAI from "openai";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -161,7 +160,10 @@ export async function fetchSpot(instrument: string): Promise<number | null> {
     clearTimeout(timeout);
     if (!res.ok) return null;
     const data = await res.json();
-    const price = data?.chart?.result?.[0]?.meta?.regularMarketPrice;
+    const meta = data?.chart?.result?.[0]?.meta;
+    // Off-hours/holidays Yahoo can omit regularMarketPrice — fall back to the
+    // previous close so validation still has a plausibility anchor.
+    const price = meta?.regularMarketPrice ?? meta?.chartPreviousClose;
     return typeof price === "number" ? price : null;
   } catch {
     // Yahoo unreachable/timed out — callers must skip the live check gracefully.
@@ -170,15 +172,9 @@ export async function fetchSpot(instrument: string): Promise<number | null> {
 }
 
 // ---------------------------------------------------------------------------
-// OpenRouter parsing
+// Claude parsing — the primary (and only) AI parser. OpenRouter was removed
+// on request; localParse below is strictly a last-resort outage fallback.
 // ---------------------------------------------------------------------------
-
-function openrouterClient(): OpenAI {
-  return new OpenAI({
-    apiKey: process.env.OPENROUTER_API_KEY,
-    baseURL: "https://openrouter.ai/api/v1",
-  });
-}
 
 // Central Anthropic config — the ONLY place ANTHROPIC_API_KEY is read.
 // Same model + max_tokens the CC prototype pins for this parse task.
@@ -186,8 +182,8 @@ const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001";
 
 if (!ANTHROPIC_API_KEY) {
-  // Loud, but not fatal: the OpenRouter → localParse fallback chain keeps the
-  // journal alive without Claude, so a missing key degrades rather than crashes.
+  // Loud, but not fatal: the localParse fallback keeps the journal alive
+  // without Claude, so a missing key degrades rather than crashes.
   console.error(
     "engine: ANTHROPIC_API_KEY is not set — Claude parsing is DISABLED. " +
       "Set it in .env.local (dev) or the Vercel project env (prod) to enable the primary parser."
@@ -195,7 +191,10 @@ if (!ANTHROPIC_API_KEY) {
 }
 
 function anthropicClient(): Anthropic {
-  return new Anthropic({ apiKey: ANTHROPIC_API_KEY });
+  // 2 SDK-level retries with a per-attempt timeout keeps transient API blips
+  // from dropping a parse to the offline fallback, while still finishing well
+  // inside the webhook's function budget (Meta retries are deduped anyway).
+  return new Anthropic({ apiKey: ANTHROPIC_API_KEY, maxRetries: 2, timeout: 10_000 });
 }
 
 function anthropicText(msg: Anthropic.Message): string {
@@ -226,6 +225,7 @@ Given a WhatsApp message from a trader, extract ONLY the following JSON object �
 
 Rules:
 - If the message is a market question, a request for tips/predictions/price targets, or general chit-chat that does not describe a trade the trader took, set "is_trade": false and every other field null.
+- "entry" is ALWAYS the price the position was OPENED at and "exit" the price it was CLOSED at, even for shorts ("sold at 210, covered at 150" -> entry: 210, exit: 150, side: "sell").
 - Never invent numbers that are not stated or clearly implied by the message.
 - Output raw JSON only, nothing else.`;
 
@@ -312,51 +312,27 @@ async function parseWithClaude(
   return extractTradeJson(raw);
 }
 
-async function parseWithOpenRouter(
-  text: string,
-  memory: Record<string, unknown>
-): Promise<TradeRecord | null> {
-  const completion = await openrouterClient().chat.completions.create({
-    model: process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash",
-    messages: [
-      { role: "system", content: parseSystemPrompt(memory) },
-      { role: "user", content: text },
-    ],
-    temperature: 0,
-  });
-  const raw = completion.choices[0]?.message?.content ?? "";
-  if (!raw) return null;
-  return extractTradeJson(raw);
-}
-
-// Provider chain: Anthropic (if ANTHROPIC_API_KEY is set) → OpenRouter → null.
-// A null return sends handleMessage to the offline localParse fallback.
+// Claude is the parser. A null return (no key, API failure after the SDK's
+// retries, or an unparseable reply) sends handleMessage to the offline
+// localParse fallback — the only case where a trade isn't parsed by Claude.
 export async function parseWithAI(
   text: string,
   memory: Record<string, unknown> = {}
 ): Promise<TradeRecord | null> {
-  if (ANTHROPIC_API_KEY) {
-    try {
-      return await parseWithClaude(text, memory);
-    } catch (err) {
-      console.error("parseWithAI: Anthropic call failed, trying OpenRouter", err);
-    }
+  if (!ANTHROPIC_API_KEY) return null;
+  try {
+    return await parseWithClaude(text, memory);
+  } catch (err) {
+    console.error("parseWithAI: Anthropic call failed", err);
+    return null;
   }
-  if (process.env.OPENROUTER_API_KEY) {
-    try {
-      return await parseWithOpenRouter(text, memory);
-    } catch (err) {
-      console.error("parseWithAI: OpenRouter call failed", err);
-    }
-  }
-  return null;
 }
 
 // ---------------------------------------------------------------------------
 // Offline fallback parser — regex/heuristics, no network. Ported from the CC
-// prototype's localParse. Used only when OpenRouter is unreachable (free-tier
-// models rate-limit and drop intermittently) so journaling never goes down
-// with it. Best-effort: standard phrasings parse fine, unusual ones may not.
+// prototype's localParse. Used ONLY when Claude is unreachable, so journaling
+// never goes down with the API; the reply flags that the fallback was used.
+// Best-effort: standard phrasings parse fine, unusual ones may not.
 // ---------------------------------------------------------------------------
 
 const KNOWN_SETUPS = [
@@ -415,8 +391,16 @@ export function localParse(text: string): TradeRecord {
     const m = re.exec(t);
     return m ? toNum(m[1]) : null;
   };
-  const entry = firstNumAfter("\\bat|\\bentry|\\bentered|\\benter|\\bin|\\bbought|\\bbuy|\\blong");
-  const exit = firstNumAfter("\\bexit|\\bexited|\\bout|\\bcovered|\\bbooked|\\bsquared|\\bclosed?|\\bcover|\\bsold");
+  // Shorts open with a sell and close with a cover/buy-back, so the keyword
+  // lists swap: "sold" opens (entry) and "covered"/"bought back" closes (exit).
+  const entry =
+    side === "sell"
+      ? firstNumAfter("\\bat|\\bentry|\\bentered|\\benter|\\bin|\\bsold|\\bsell|\\bshorted|\\bshort|\\bwrote")
+      : firstNumAfter("\\bat|\\bentry|\\bentered|\\benter|\\bin|\\bbought|\\bbuy|\\blong");
+  const exit =
+    side === "sell"
+      ? firstNumAfter("\\bexit|\\bexited|\\bout|\\bcovered|\\bcover|\\bbought\\s+back|\\bbuy\\s*back|\\bbooked|\\bsquared|\\bclosed?")
+      : firstNumAfter("\\bexit|\\bexited|\\bout|\\bcovered|\\bbooked|\\bsquared|\\bclosed?|\\bcover|\\bsold");
 
   let stated_pnl: number | null = null;
   const km = t.match(/(-?\d+(?:\.\d+)?)\s*k\b/);
@@ -724,16 +708,19 @@ export async function handleMessage(text: string, ctx: ConversationContext): Pro
   }
 
   let parsed = await parseWithAI(trimmed, ctx.memory);
+  let parserNote = "";
   if (!parsed) {
-    // OpenRouter is down or rate-limited. Fall back to the offline regex
+    // Claude is unreachable (or no key). Fall back to the offline regex
     // parser, but only trust it when it actually sees a trade — otherwise
     // keep the honest "parser unavailable" reply rather than misfiling a
-    // message the regexes couldn't read.
+    // message the regexes couldn't read. The reply says the fallback was
+    // used, so a silently mis-parsed row never masquerades as a Claude parse.
     const fallback = localParse(trimmed);
     if (!fallback.is_trade) {
       return { reply: PARSER_UNAVAILABLE_REPLY };
     }
-    console.warn("handleMessage: AI parser unavailable, used local fallback parser");
+    console.warn("handleMessage: Claude unavailable, used local fallback parser");
+    parserNote = "⚠️ Smart parser was unreachable — parsed with the basic fallback, double-check the numbers.\n\n";
     parsed = fallback;
   }
 
@@ -743,12 +730,12 @@ export async function handleMessage(text: string, ctx: ConversationContext): Pro
 
   const missing = requiredMissing(parsed);
   if (missing.length) {
-    return { reply: buildMissingFieldsReply(missing), pendingTrade: clearsPending };
+    return { reply: parserNote + buildMissingFieldsReply(missing), pendingTrade: clearsPending };
   }
 
   const { hardErrors, holdReasons } = await validateTrade(parsed);
   if (hardErrors.length) {
-    return { reply: buildHardRejectReply(hardErrors), pendingTrade: clearsPending };
+    return { reply: parserNote + buildHardRejectReply(hardErrors), pendingTrade: clearsPending };
   }
 
   const scratched = parsed.entry !== null && parsed.exit !== null && parsed.entry === parsed.exit;
@@ -761,7 +748,7 @@ export async function handleMessage(text: string, ctx: ConversationContext): Pro
 
   if (allHoldReasons.length) {
     return {
-      reply: buildHoldReply(allHoldReasons),
+      reply: parserNote + buildHoldReply(allHoldReasons),
       pendingTrade: { trade: parsed, reasons: allHoldReasons },
     };
   }
@@ -769,7 +756,7 @@ export async function handleMessage(text: string, ctx: ConversationContext): Pro
   const row = finalizeTrade(parsed);
   const { mismatch, signFlip } = pnlMismatch(parsed, row.computed_pnl);
   return {
-    reply: buildConfirmation(row, {
+    reply: parserNote + buildConfirmation(row, {
       optionalMissing: optionalMissing(parsed),
       mismatch,
       signFlip,
@@ -869,24 +856,7 @@ export async function generateCoachingLine(
       const line = anthropicText(msg).trim();
       if (line) return line;
     } catch (err) {
-      console.error("generateCoachingLine: Anthropic call failed, trying OpenRouter", err);
-    }
-  }
-
-  if (process.env.OPENROUTER_API_KEY) {
-    try {
-      const completion = await openrouterClient().chat.completions.create({
-        model: process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash",
-        messages: [
-          { role: "system", content: COACH_SYSTEM_PROMPT },
-          { role: "user", content: userContent },
-        ],
-        temperature: 0.4,
-      });
-      const line = completion.choices[0]?.message?.content?.trim();
-      if (line) return line;
-    } catch (err) {
-      console.error("generateCoachingLine: OpenRouter call failed", err);
+      console.error("generateCoachingLine: Anthropic call failed", err);
     }
   }
 
