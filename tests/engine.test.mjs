@@ -25,7 +25,10 @@ const {
   LOT_SIZES,
 } = engine;
 
-const freshCtx = () => ({ memory: {}, pendingTrade: null, lastTrade: null });
+// An already-onboarded trader — the default for trade-flow tests.
+const freshCtx = () => ({ memory: { onboarded: true }, pendingTrade: null, lastTrade: null });
+// A brand-new contact — hits the onboarding interview.
+const newUserCtx = () => ({ memory: {}, pendingTrade: null, lastTrade: null });
 
 // Live spots fetched once; strike choices derive from them so the plausibility
 // band never goes stale as the index moves.
@@ -231,6 +234,42 @@ test("handleMessage: unparseable non-trade with no AI available says parser unav
   const res = await handleMessage("hello there my friend", freshCtx());
   assert.match(res.reply, /Couldn't reach the parser/);
   assert.equal(res.tradeToLog, undefined);
+});
+
+test("onboarding: first 'Hey' runs the interview and personalises the bot", async () => {
+  const ctx = newUserCtx();
+
+  const r1 = await handleMessage("Hey", ctx);
+  assert.match(r1.reply, /What should I call you/);
+  ctx.memory = { ...ctx.memory, ...r1.memoryPatch };
+
+  const r2 = await handleMessage("i'm Aryan", ctx);
+  assert.match(r2.reply, /Nice to meet you, Aryan/);
+  ctx.memory = { ...ctx.memory, ...r2.memoryPatch };
+
+  const r3 = await handleMessage("mostly banknifty and nifty options", ctx);
+  assert.match(r3.reply, /how many lots/);
+  ctx.memory = { ...ctx.memory, ...r3.memoryPatch };
+  assert.deepEqual(ctx.memory.usualInstruments, ["BANKNIFTY", "NIFTY"]);
+
+  const r4 = await handleMessage("usually 2 lots", ctx);
+  assert.match(r4.reply, /personalised to you, Aryan/);
+  assert.match(r4.reply, /start logging your trades/);
+  ctx.memory = { ...ctx.memory, ...r4.memoryPatch };
+  assert.equal(ctx.memory.onboarded, true);
+  assert.equal(ctx.memory.traderName, "Aryan");
+  assert.equal(ctx.memory.usualLots, 2);
+
+  // After onboarding a trade logs normally.
+  const r5 = await handleMessage(`bought 2 lots NIFTY ${niftyStrike()} CE at 120, exited at 150`, ctx);
+  assert.ok(r5.tradeToLog);
+});
+
+test("onboarding: a first message that is already a trade skips the interview", async () => {
+  const ctx = newUserCtx();
+  const res = await handleMessage(`bought 2 lots NIFTY ${niftyStrike()} CE at 120, exited at 150`, ctx);
+  assert.ok(res.tradeToLog, `expected trade to log, got:\n${res.reply}`);
+  assert.equal(res.memoryPatch?.onboarded, true);
 });
 
 test("handleMessage: partial trade is remembered, follow-up completes and logs it", async () => {

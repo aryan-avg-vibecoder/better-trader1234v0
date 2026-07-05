@@ -312,8 +312,12 @@ export interface ParseContext {
 }
 
 // Keys the engine itself stores inside conversation.memory — stripped from
-// the "trader context" JSON so the prompt doesn't see them twice.
-const ENGINE_MEMORY_KEYS = ["partialTrade", "partialTradeMissing", "partialTradeAt"];
+// the "trader context" JSON so the prompt doesn't see them twice. (Profile
+// keys like traderName / usualInstruments stay IN — they're the context.)
+const ENGINE_MEMORY_KEYS = [
+  "partialTrade", "partialTradeMissing", "partialTradeAt",
+  "onboarded", "onboardingStep",
+];
 
 function parseSystemPrompt(ctx: ParseContext): string {
   const sections: string[] = [PARSE_SYSTEM_PROMPT];
@@ -723,6 +727,108 @@ export function buildConfirmation(
 }
 
 // ---------------------------------------------------------------------------
+// Onboarding — the first contact runs a short Q&A (name, usual instruments,
+// usual size). Answers live in conversation.memory, flow into the parser's
+// trader context, and personalise replies from the first trade onward.
+// ---------------------------------------------------------------------------
+
+// Ordered so compound names win ("banknifty" must not also count as "nifty").
+const INSTRUMENT_PATTERNS: Array<[RegExp, string]> = [
+  [/bank\s*nifty/i, "BANKNIFTY"],
+  [/fin\s*nifty/i, "FINNIFTY"],
+  [/sensex/i, "SENSEX"],
+  [/nifty/i, "NIFTY"],
+];
+
+function extractInstruments(text: string): string[] {
+  const found: string[] = [];
+  let rest = text;
+  for (const [re, name] of INSTRUMENT_PATTERNS) {
+    if (re.test(rest)) {
+      found.push(name);
+      rest = rest.replace(new RegExp(re.source, "gi"), " ");
+    }
+  }
+  return found;
+}
+
+function cleanName(text: string): string {
+  const cleaned = text
+    .replace(/^(hi|hey|hello|yo|namaste)[,!. ]*/i, "")
+    .replace(/\b(i am|i'?m|my name is|this is|call me|it'?s)\b/gi, " ")
+    .replace(/[^\p{L} .'-]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "trader";
+  return cleaned
+    .split(" ")
+    .slice(0, 3)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ")
+    .slice(0, 40);
+}
+
+// Returns the next onboarding reply, or null when the message is already a
+// trade — a trader who opens with a real trade skips the interview.
+function onboardingReply(text: string, ctx: ConversationContext): EngineResult | null {
+  if (localParse(text).is_trade) return null;
+
+  const step = Number(ctx.memory?.onboardingStep ?? 0);
+
+  if (step === 0) {
+    return {
+      reply:
+        "Hey! 👋 I'm *Better Trader* — your personal trade-journal coach on WhatsApp. " +
+        "I log every trade you send me, sanity-check the numbers against the live market, and help you review your own patterns. No tips, no market calls — just your journal.\n\n" +
+        "Quick setup so I can personalise things (30 seconds):\n\n" +
+        "1️⃣ What should I call you?",
+      memoryPatch: { onboardingStep: 1 },
+    };
+  }
+
+  if (step === 1) {
+    const traderName = cleanName(text);
+    return {
+      reply:
+        `Nice to meet you, ${traderName} 🤝\n\n` +
+        "2️⃣ What do you usually trade? (e.g. NIFTY / BANKNIFTY / FINNIFTY / SENSEX — options or futures)",
+      memoryPatch: { traderName, onboardingStep: 2 },
+    };
+  }
+
+  if (step === 2) {
+    const instruments = extractInstruments(text);
+    const usualInstruments = instruments.length ? instruments : [text.trim().slice(0, 60)];
+    return {
+      reply: "Got it ✅\n\n3️⃣ Last one — how many lots do you usually trade at a time?",
+      memoryPatch: { usualInstruments, onboardingStep: 3 },
+    };
+  }
+
+  // Step 3 — usual size, then the interview is done.
+  const lotsMatch = text.match(/\d+/);
+  const usualLots: number | string = lotsMatch ? parseInt(lotsMatch[0], 10) : text.trim().slice(0, 30);
+  const name = typeof ctx.memory?.traderName === "string" ? (ctx.memory.traderName as string) : "trader";
+  const instruments = Array.isArray(ctx.memory?.usualInstruments)
+    ? (ctx.memory.usualInstruments as string[])
+    : [];
+  const exampleInstrument = instruments[0] ?? "NIFTY";
+  // A plausible strike for the example, so the demo line doesn't look off.
+  const exampleStrike =
+    { NIFTY: 24300, BANKNIFTY: 57500, FINNIFTY: 26800, SENSEX: 80500 }[exampleInstrument] ?? 24300;
+  return {
+    reply:
+      `Perfect — *I'm now personalised to you, ${name}* ✅\n` +
+      `Your usual game: ${instruments.length ? instruments.join(", ") : "index trading"}` +
+      (typeof usualLots === "number" ? ` · ~${usualLots} lot(s) a trade` : "") +
+      ".\n\n" +
+      "Let's start logging your trades 📓 Send one in plain English, e.g.:\n" +
+      `"bought 2 lots ${exampleInstrument} ${exampleStrike} CE at 120, sold at 150"`,
+    memoryPatch: { usualLots, onboarded: true, onboardingStep: null },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Orchestrator
 // ---------------------------------------------------------------------------
 
@@ -766,11 +872,27 @@ function mergeTradeRecords(base: TradeRecord, add: TradeRecord): TradeRecord {
 
 export async function handleMessage(text: string, ctx: ConversationContext): Promise<EngineResult> {
   const trimmed = text.trim();
-  const lower = trimmed.toLowerCase();
 
-  if (lower === "/help" || lower === "/start") {
+  if (trimmed.toLowerCase() === "/help" || trimmed.toLowerCase() === "/start") {
     return { reply: HELP_TEXT };
   }
+
+  // First contact: run the onboarding interview — unless the trader opened
+  // with an actual trade, in which case skip it for good and just log.
+  if (!ctx.memory?.onboarded) {
+    const onboarding = onboardingReply(trimmed, ctx);
+    if (onboarding) return onboarding;
+    const result = await handleTradeMessage(text, ctx);
+    result.memoryPatch = { ...(result.memoryPatch ?? {}), onboarded: true };
+    return result;
+  }
+
+  return handleTradeMessage(text, ctx);
+}
+
+async function handleTradeMessage(text: string, ctx: ConversationContext): Promise<EngineResult> {
+  const trimmed = text.trim();
+  const lower = trimmed.toLowerCase();
 
   // A pending trade is waiting on `confirm` (or an equivalent word).
   if (ctx.pendingTrade && isConfirmWord(trimmed)) {
@@ -802,7 +924,9 @@ export async function handleMessage(text: string, ctx: ConversationContext): Pro
 
   let parsed = await parseWithAI(trimmed, {
     memory: ctx.memory,
-    name: ctx.name,
+    // Prefer the name the trader gave during onboarding over the WhatsApp
+    // profile name.
+    name: (typeof ctx.memory?.traderName === "string" ? (ctx.memory.traderName as string) : null) ?? ctx.name,
     history: ctx.history,
     partialTrade,
     partialMissing,
