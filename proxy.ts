@@ -23,7 +23,7 @@ export function proxy(req: NextRequest) {
       const sep = decoded.indexOf(":");
       const user = decoded.slice(0, sep);
       const pass = decoded.slice(sep + 1);
-      if (user === "admin" && constantTimeEqual(pass, expected)) {
+      if (user === "bettertrader" && constantTimeEqual(pass, expected)) {
         return NextResponse.next();
       }
     } catch {
