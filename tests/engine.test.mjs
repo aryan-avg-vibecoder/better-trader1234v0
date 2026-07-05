@@ -233,6 +233,41 @@ test("handleMessage: unparseable non-trade with no AI available says parser unav
   assert.equal(res.tradeToLog, undefined);
 });
 
+test("handleMessage: partial trade is remembered, follow-up completes and logs it", async () => {
+  const ctx = freshCtx();
+
+  // 1. Incomplete trade → asks for the missing fields AND stores the partial.
+  const first = await handleMessage(`bought 2 lots banknifty ${bankniftyStrike()} ce`, ctx);
+  assert.match(first.reply, /Almost there/);
+  assert.equal(first.tradeToLog, undefined);
+  assert.ok(first.memoryPatch?.partialTrade, "partial trade stored in memory");
+  assert.ok(Array.isArray(first.memoryPatch?.partialTradeMissing));
+
+  // 2. Simulate the webhook persisting the memory patch, then send just the
+  //    missing fields — they must merge into the remembered partial.
+  ctx.memory = { ...ctx.memory, ...first.memoryPatch };
+  const second = await handleMessage("at 210, out 250", ctx);
+  assert.ok(second.tradeToLog, `expected merged trade to log; reply was:\n${second.reply}`);
+  assert.equal(second.tradeToLog.instrument, "BANKNIFTY");
+  assert.equal(second.tradeToLog.entry, 210);
+  assert.equal(second.tradeToLog.exit, 250);
+  assert.equal(second.tradeToLog.computed_pnl, (250 - 210) * 2 * LOT_SIZES.BANKNIFTY);
+  assert.equal(second.memoryPatch?.partialTrade, null); // cleared after logging
+});
+
+test("handleMessage: a different contract does NOT inherit the stale partial", async () => {
+  const ctx = freshCtx();
+  const first = await handleMessage(`bought 2 lots banknifty ${bankniftyStrike()} ce`, ctx);
+  ctx.memory = { ...ctx.memory, ...first.memoryPatch };
+
+  // A complete trade on a different instrument starts fresh (no lots=2 leak).
+  const second = await handleMessage(`sold 1 lot nifty ${niftyStrike()} pe at 95, covered at 60`, ctx);
+  assert.ok(second.tradeToLog);
+  assert.equal(second.tradeToLog.instrument, "NIFTY");
+  assert.equal(second.tradeToLog.lots, 1);
+  assert.equal(second.tradeToLog.computed_pnl, (95 - 60) * 1 * LOT_SIZES.NIFTY);
+});
+
 test("handleMessage: offline-fallback parse is flagged in the reply, never silent", async () => {
   // No AI keys in this suite, so any parsed trade came from localParse — the
   // reply must say so instead of masquerading as a Claude parse.

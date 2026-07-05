@@ -79,10 +79,20 @@ export interface PendingTradeState {
   reasons: string[];
 }
 
+export interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
 export interface ConversationContext {
   memory: Record<string, unknown>;
   pendingTrade: PendingTradeState | null;
   lastTrade: { signature: string } | null;
+  // Trader's WhatsApp profile name, when known.
+  name?: string | null;
+  // Last N messages (oldest first) — gives the parser conversational memory
+  // so follow-ups ("ce, 5, 120, 100") resolve against what was just asked.
+  history?: ChatTurn[];
 }
 
 export interface EngineResult {
@@ -224,7 +234,9 @@ Given a WhatsApp message from a trader, extract ONLY the following JSON object �
 }
 
 Rules:
+- Classify ONLY the newest trader message (the user message of this request). Any recent-conversation context you are given is for resolving references — it is NOT the thing to classify.
 - If the message is a market question, a request for tips/predictions/price targets, or general chit-chat that does not describe a trade the trader took, set "is_trade": false and every other field null.
+- An INCOMPLETE trade description is still a trade: "bought banknifty" -> {"instrument": "BANKNIFTY", "side": "buy", "is_trade": true} with every unknown field null. "is_trade" is false only when NO trade action is being described.
 - "entry" is ALWAYS the price the position was OPENED at and "exit" the price it was CLOSED at, even for shorts ("sold at 210, covered at 150" -> entry: 210, exit: 150, side: "sell").
 - Never invent numbers that are not stated or clearly implied by the message.
 - Output raw JSON only, nothing else.`;
@@ -287,24 +299,61 @@ function extractTradeJson(raw: string): TradeRecord | null {
   return null;
 }
 
-function parseSystemPrompt(memory: Record<string, unknown>): string {
-  return (
-    PARSE_SYSTEM_PROMPT +
-    (Object.keys(memory).length
-      ? `\n\nTrader context (for disambiguation only): ${JSON.stringify(memory)}`
-      : "")
-  );
+// How much conversational memory the parser sees. 15 messages ≈ several
+// trade exchanges — enough to resolve names, references and follow-ups.
+export const HISTORY_LIMIT = 15;
+
+export interface ParseContext {
+  memory: Record<string, unknown>;
+  name?: string | null;
+  history?: ChatTurn[];
+  partialTrade?: TradeRecord | null;
+  partialMissing?: string[] | null;
 }
 
-async function parseWithClaude(
-  text: string,
-  memory: Record<string, unknown>
-): Promise<TradeRecord | null> {
+// Keys the engine itself stores inside conversation.memory — stripped from
+// the "trader context" JSON so the prompt doesn't see them twice.
+const ENGINE_MEMORY_KEYS = ["partialTrade", "partialTradeMissing", "partialTradeAt"];
+
+function parseSystemPrompt(ctx: ParseContext): string {
+  const sections: string[] = [PARSE_SYSTEM_PROMPT];
+
+  if (ctx.name) sections.push(`Trader's name: ${ctx.name}`);
+
+  const mem = { ...ctx.memory };
+  for (const k of ENGINE_MEMORY_KEYS) delete mem[k];
+  if (Object.keys(mem).length) {
+    sections.push(`Trader context (for disambiguation only): ${JSON.stringify(mem)}`);
+  }
+
+  if (ctx.history?.length) {
+    sections.push(
+      "Recent conversation (oldest first — use it to resolve references and follow-ups):\n" +
+        ctx.history
+          .map((h) => `${h.role === "user" ? "Trader" : "Bot"}: ${h.content.slice(0, 300)}`)
+          .join("\n")
+    );
+  }
+
+  if (ctx.partialTrade) {
+    sections.push(
+      `The trader's previous message described an INCOMPLETE trade. Partial record so far: ${JSON.stringify(ctx.partialTrade)}` +
+        (ctx.partialMissing?.length
+          ? `\nThey were asked to supply, in this order: ${ctx.partialMissing.join(", ")}.`
+          : "") +
+        `\nIf the new message supplies any of these fields — including as bare positional values (e.g. "ce, 5, 120, 100" answering that exact order) — MERGE them into the partial record and return the complete merged record with "is_trade": true. Fields already present in the partial record keep their values unless the new message clearly changes them.`
+    );
+  }
+
+  return sections.join("\n\n");
+}
+
+async function parseWithClaude(text: string, ctx: ParseContext): Promise<TradeRecord | null> {
   const msg = await anthropicClient().messages.create({
     model: ANTHROPIC_MODEL,
     max_tokens: 1000,
     temperature: 0,
-    system: parseSystemPrompt(memory),
+    system: parseSystemPrompt(ctx),
     messages: [{ role: "user", content: text }],
   });
   const raw = anthropicText(msg);
@@ -317,11 +366,11 @@ async function parseWithClaude(
 // localParse fallback — the only case where a trade isn't parsed by Claude.
 export async function parseWithAI(
   text: string,
-  memory: Record<string, unknown> = {}
+  ctx: ParseContext = { memory: {} }
 ): Promise<TradeRecord | null> {
   if (!ANTHROPIC_API_KEY) return null;
   try {
-    return await parseWithClaude(text, memory);
+    return await parseWithClaude(text, ctx);
   } catch (err) {
     console.error("parseWithAI: Anthropic call failed", err);
     return null;
@@ -681,6 +730,40 @@ function isConfirmWord(text: string): boolean {
   return CONFIRM_WORDS.has(text.trim().toLowerCase());
 }
 
+// An incomplete trade is remembered in conversation.memory so the next
+// message ("ce, 5, 120, 100") can complete it instead of being misread as
+// chit-chat. Stale partials are ignored after this long.
+const PARTIAL_TTL_MS = 12 * 60 * 60 * 1000;
+const CLEAR_PARTIAL = { partialTrade: null, partialTradeMissing: null, partialTradeAt: null };
+
+function hasAnyTradeField(rec: TradeRecord): boolean {
+  return (
+    rec.instrument !== null || rec.option_type !== null || rec.side !== null ||
+    rec.strike !== null || rec.lots !== null || rec.entry !== null ||
+    rec.exit !== null || rec.stated_pnl !== null
+  );
+}
+
+// Merge a follow-up message's fields into the remembered partial trade.
+// New non-null values win; everything else carries over from the partial.
+function mergeTradeRecords(base: TradeRecord, add: TradeRecord): TradeRecord {
+  return {
+    instrument: add.instrument ?? base.instrument,
+    strike: add.strike ?? base.strike,
+    option_type: add.option_type ?? base.option_type,
+    side: add.side ?? base.side,
+    lots: add.lots ?? base.lots,
+    entry: add.entry ?? base.entry,
+    exit: add.exit ?? base.exit,
+    stated_pnl: add.stated_pnl ?? base.stated_pnl,
+    setup: add.setup ?? base.setup,
+    conviction: add.conviction ?? base.conviction,
+    plan_adherent: add.plan_adherent ?? base.plan_adherent,
+    notes: add.notes ?? base.notes,
+    is_trade: true,
+  };
+}
+
 export async function handleMessage(text: string, ctx: ConversationContext): Promise<EngineResult> {
   const trimmed = text.trim();
   const lower = trimmed.toLowerCase();
@@ -696,6 +779,7 @@ export async function handleMessage(text: string, ctx: ConversationContext): Pro
       reply: buildConfirmation(row, { optionalMissing: optionalMissing(ctx.pendingTrade.trade) }),
       tradeToLog: row,
       pendingTrade: null,
+      memoryPatch: CLEAR_PARTIAL,
     };
   }
 
@@ -703,25 +787,51 @@ export async function handleMessage(text: string, ctx: ConversationContext): Pro
   // whatever this new message turns out to be (a fresh trade, a question, etc).
   const clearsPending = ctx.pendingTrade ? null : undefined;
 
+  // Read the remembered partial trade (if any, and still fresh).
+  const partialAtRaw = ctx.memory?.partialTradeAt;
+  const partialAt = typeof partialAtRaw === "string" ? Date.parse(partialAtRaw) : NaN;
+  const partialFresh = Number.isFinite(partialAt) && Date.now() - partialAt < PARTIAL_TTL_MS;
+  const partialTrade = partialFresh ? ((ctx.memory?.partialTrade as TradeRecord | null) ?? null) : null;
+  const partialMissing = partialFresh
+    ? ((ctx.memory?.partialTradeMissing as string[] | null) ?? null)
+    : null;
+
   if (looksLikeQuestion(trimmed)) {
     return { reply: JOURNAL_ONLY_REPLY, pendingTrade: clearsPending };
   }
 
-  let parsed = await parseWithAI(trimmed, ctx.memory);
+  let parsed = await parseWithAI(trimmed, {
+    memory: ctx.memory,
+    name: ctx.name,
+    history: ctx.history,
+    partialTrade,
+    partialMissing,
+  });
   let parserNote = "";
   if (!parsed) {
     // Claude is unreachable (or no key). Fall back to the offline regex
-    // parser, but only trust it when it actually sees a trade — otherwise
-    // keep the honest "parser unavailable" reply rather than misfiling a
-    // message the regexes couldn't read. The reply says the fallback was
-    // used, so a silently mis-parsed row never masquerades as a Claude parse.
+    // parser, but only trust it when it actually sees a trade (or supplies
+    // fields for a remembered partial one) — otherwise keep the honest
+    // "parser unavailable" reply rather than misfiling a message the regexes
+    // couldn't read. The reply says the fallback was used, so a silently
+    // mis-parsed row never masquerades as a Claude parse.
     const fallback = localParse(trimmed);
-    if (!fallback.is_trade) {
+    if (!fallback.is_trade && !(partialTrade && hasAnyTradeField(fallback))) {
       return { reply: PARSER_UNAVAILABLE_REPLY };
     }
     console.warn("handleMessage: Claude unavailable, used local fallback parser");
     parserNote = "⚠️ Smart parser was unreachable — parsed with the basic fallback, double-check the numbers.\n\n";
     parsed = fallback;
+  }
+
+  // Complete the remembered partial trade with whatever this message adds —
+  // unless the message names a different contract, which starts a new trade.
+  if (partialTrade && hasAnyTradeField(parsed)) {
+    const differentContract =
+      parsed.instrument !== null &&
+      partialTrade.instrument !== null &&
+      parsed.instrument !== partialTrade.instrument;
+    if (!differentContract) parsed = mergeTradeRecords(partialTrade, parsed);
   }
 
   if (!parsed.is_trade) {
@@ -730,7 +840,16 @@ export async function handleMessage(text: string, ctx: ConversationContext): Pro
 
   const missing = requiredMissing(parsed);
   if (missing.length) {
-    return { reply: parserNote + buildMissingFieldsReply(missing), pendingTrade: clearsPending };
+    // Remember the partial so the next message can complete it.
+    return {
+      reply: parserNote + buildMissingFieldsReply(missing),
+      pendingTrade: clearsPending,
+      memoryPatch: {
+        partialTrade: parsed,
+        partialTradeMissing: missing.map((m) => m.label),
+        partialTradeAt: new Date().toISOString(),
+      },
+    };
   }
 
   const { hardErrors, holdReasons } = await validateTrade(parsed);
@@ -747,9 +866,11 @@ export async function handleMessage(text: string, ctx: ConversationContext): Pro
   if (duplicate) allHoldReasons.push("🔁 this looks identical to the trade you just logged");
 
   if (allHoldReasons.length) {
+    // The (now complete) trade moved into pending_trade — drop the partial.
     return {
       reply: parserNote + buildHoldReply(allHoldReasons),
       pendingTrade: { trade: parsed, reasons: allHoldReasons },
+      memoryPatch: CLEAR_PARTIAL,
     };
   }
 
@@ -764,6 +885,7 @@ export async function handleMessage(text: string, ctx: ConversationContext): Pro
     }),
     tradeToLog: row,
     pendingTrade: clearsPending,
+    memoryPatch: CLEAR_PARTIAL,
   };
 }
 

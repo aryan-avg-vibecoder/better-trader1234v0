@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { supabaseAdmin } from "@/lib/supabase";
-import { handleMessage, type ConversationContext, type PendingTradeState } from "@/lib/engine";
+import {
+  handleMessage,
+  HISTORY_LIMIT,
+  type ChatTurn,
+  type ConversationContext,
+  type PendingTradeState,
+} from "@/lib/engine";
 import { sendWhatsAppMessage } from "@/lib/whatsapp";
 
 export const dynamic = "force-dynamic";
@@ -120,6 +126,22 @@ async function findOrCreateConversation(
   return created as ConversationRow;
 }
 
+// Last N messages, oldest first — the engine feeds these to the parser so
+// follow-ups resolve against what was just asked (and it knows the trader).
+async function fetchRecentHistory(
+  supabase: SupabaseClient,
+  conversationId: string
+): Promise<ChatTurn[]> {
+  const { data } = await supabase
+    .from("messages")
+    .select("role, content")
+    .eq("conversation_id", conversationId)
+    .in("role", ["user", "assistant"])
+    .order("created_at", { ascending: false })
+    .limit(HISTORY_LIMIT);
+  return ((data ?? []) as ChatTurn[]).reverse();
+}
+
 async function fetchLastTradeSignature(
   supabase: SupabaseClient,
   conversationId: string
@@ -138,6 +160,10 @@ async function processIncomingMessage(supabase: SupabaseClient, msg: MetaMessage
   const phone = msg.from;
   const body = msg.text!.body;
   const conversation = await findOrCreateConversation(supabase, phone, name);
+
+  // Fetched BEFORE the new message is stored, so history is everything up to
+  // (but not including) the message being processed.
+  const history = await fetchRecentHistory(supabase, conversation.id);
 
   const { error: insertErr } = await supabase.from("messages").insert({
     conversation_id: conversation.id,
@@ -164,6 +190,8 @@ async function processIncomingMessage(supabase: SupabaseClient, msg: MetaMessage
     memory: conversation.memory ?? {},
     pendingTrade: conversation.pending_trade ?? null,
     lastTrade,
+    name: conversation.name,
+    history,
   };
 
   const result = await handleMessage(body, ctx);
