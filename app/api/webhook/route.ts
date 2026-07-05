@@ -9,8 +9,15 @@ import {
   type PendingTradeState,
 } from "@/lib/engine";
 import { sendWhatsAppMessage } from "@/lib/whatsapp";
+import { verifyMetaSignature } from "@/lib/metaSignature";
 
 export const dynamic = "force-dynamic";
+
+// Abuse guard: cap how fast one phone can make the bot think. Rate-limited
+// messages are still stored (they're part of the journal-of-record) but not
+// parsed or replied to.
+const RATE_LIMIT_PER_MINUTE = 8;
+const RATE_LIMIT_PER_HOUR = 60;
 
 interface MetaMessage {
   from: string;
@@ -56,9 +63,28 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  // Signature check runs over the RAW body, before any parsing.
+  const rawBody = await req.text();
+  const signature = verifyMetaSignature(
+    rawBody,
+    req.headers.get("x-hub-signature-256"),
+    process.env.META_APP_SECRET
+  );
+  if (signature === "invalid") {
+    // Not from Meta — reject before it can poison a journal or burn credits.
+    console.error("webhook: X-Hub-Signature-256 check FAILED — request rejected");
+    return new NextResponse("invalid signature", { status: 401 });
+  }
+  if (signature === "unconfigured") {
+    console.error(
+      "webhook: META_APP_SECRET is not set — accepting UNVERIFIED webhooks. " +
+        "Set it (Meta App Dashboard → Settings → Basic → App Secret) before launch."
+    );
+  }
+
   let payload: MetaWebhookPayload;
   try {
-    payload = await req.json();
+    payload = JSON.parse(rawBody);
   } catch {
     return NextResponse.json({ ok: true });
   }
@@ -122,7 +148,19 @@ async function findOrCreateConversation(
     .insert({ phone, name })
     .select("id, phone, name, mode, memory, pending_trade")
     .single();
-  if (error) throw error;
+  if (error) {
+    // 23505: two first messages raced and the other invocation created the
+    // conversation between our select and insert — use theirs.
+    if ((error as { code?: string }).code === "23505") {
+      const { data: raced } = await supabase
+        .from("conversations")
+        .select("id, phone, name, mode, memory, pending_trade")
+        .eq("phone", phone)
+        .single();
+      if (raced) return raced as ConversationRow;
+    }
+    throw error;
+  }
   return created as ConversationRow;
 }
 
@@ -140,6 +178,20 @@ async function fetchRecentHistory(
     .order("created_at", { ascending: false })
     .limit(HISTORY_LIMIT);
   return ((data ?? []) as ChatTurn[]).reverse();
+}
+
+async function userMessagesSince(
+  supabase: SupabaseClient,
+  conversationId: string,
+  windowMs: number
+): Promise<number> {
+  const { count } = await supabase
+    .from("messages")
+    .select("id", { count: "exact", head: true })
+    .eq("conversation_id", conversationId)
+    .eq("role", "user")
+    .gte("created_at", new Date(Date.now() - windowMs).toISOString());
+  return count ?? 0;
 }
 
 async function fetchLastTradeSignature(
@@ -184,6 +236,29 @@ async function processIncomingMessage(supabase: SupabaseClient, msg: MetaMessage
 
   // Human mode: store only, a person replies from the dashboard.
   if (conversation.mode === "human") return;
+
+  // Rate limiting — the just-inserted message is included in the counts.
+  const perMinute = await userMessagesSince(supabase, conversation.id, 60_000);
+  if (perMinute > RATE_LIMIT_PER_MINUTE) {
+    console.warn(`webhook: rate limit — ${phone} sent ${perMinute} messages in a minute, skipping`);
+    if (perMinute === RATE_LIMIT_PER_MINUTE + 1) {
+      // Tell them once, then go quiet until the window clears.
+      const note = "Whoa — that's faster than I can journal 🙏 Give me a minute, then resend the last one.";
+      const send = await sendWhatsAppMessage(phone, note);
+      await supabase.from("messages").insert({
+        conversation_id: conversation.id,
+        role: "assistant",
+        content: note,
+        whatsapp_msg_id: send.messageId ?? null,
+      });
+    }
+    return;
+  }
+  const perHour = await userMessagesSince(supabase, conversation.id, 3_600_000);
+  if (perHour > RATE_LIMIT_PER_HOUR) {
+    console.warn(`webhook: rate limit — ${phone} sent ${perHour} messages in an hour, skipping`);
+    return;
+  }
 
   const lastTrade = await fetchLastTradeSignature(supabase, conversation.id);
   const ctx: ConversationContext = {

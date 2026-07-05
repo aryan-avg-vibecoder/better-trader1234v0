@@ -4,7 +4,6 @@ import { useCallback, useEffect, useState } from "react";
 import Sidebar from "./components/Sidebar";
 import ChatPanel from "./components/ChatPanel";
 import JournalPanel from "./components/JournalPanel";
-import { createBrowserSupabase } from "@/lib/supabase";
 import { EMPTY_STATS, type ConversationSummary, type JournalStats, type MessageRow, type TradeRow } from "./components/types";
 
 export default function DashboardPage() {
@@ -40,19 +39,12 @@ export default function DashboardPage() {
     refreshConversations();
   }, [refreshConversations]);
 
-  // Keep the sidebar live: any conversation insert/update (new trader, a
-  // bumped last-message timestamp, a mode flip) refetches the light list.
+  // Keep the sidebar live by polling the authenticated API. (The browser
+  // Supabase client was removed: the public anon key must not be able to
+  // read anything, so Realtime subscriptions are out.)
   useEffect(() => {
-    const supabase = createBrowserSupabase();
-    const channel = supabase
-      .channel("conversations-list")
-      .on("postgres_changes", { event: "*", schema: "public", table: "conversations" }, () => {
-        refreshConversations();
-      })
-      .subscribe();
-    return () => {
-      supabase.removeChannel(channel);
-    };
+    const id = setInterval(refreshConversations, 5000);
+    return () => clearInterval(id);
   }, [refreshConversations]);
 
   useEffect(() => {
@@ -65,28 +57,11 @@ export default function DashboardPage() {
     refreshMessages(selectedId);
     refreshTrades(selectedId);
 
-    const supabase = createBrowserSupabase();
-    const channel = supabase
-      .channel(`conversation-${selectedId}`)
-      .on(
-        "postgres_changes",
-        { event: "INSERT", schema: "public", table: "messages", filter: `conversation_id=eq.${selectedId}` },
-        (payload) => {
-          setMessages((prev) => [...prev, payload.new as MessageRow]);
-        }
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "trades", filter: `conversation_id=eq.${selectedId}` },
-        () => {
-          refreshTrades(selectedId);
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
+    const id = setInterval(() => {
+      refreshMessages(selectedId);
+      refreshTrades(selectedId);
+    }, 4000);
+    return () => clearInterval(id);
   }, [selectedId, refreshMessages, refreshTrades]);
 
   const selectedConversation = conversations.find((c) => c.id === selectedId) ?? null;
