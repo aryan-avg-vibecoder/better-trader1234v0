@@ -1,0 +1,260 @@
+// Engine test suite — runs with Node's built-in test runner (node --test).
+// No API keys are used: both are deleted before the engine loads, so the
+// AI chain short-circuits to the offline localParse path and no credits are
+// spent. Yahoo Finance calls are free; tests that depend on a live quote
+// skip themselves gracefully if Yahoo is unreachable.
+import { test, before } from "node:test";
+import assert from "node:assert/strict";
+
+delete process.env.ANTHROPIC_API_KEY;
+delete process.env.OPENROUTER_API_KEY;
+
+const engine = await import("../lib/engine.ts");
+const {
+  computePnl,
+  localParse,
+  looksLikeQuestion,
+  tradeSignature,
+  journalSummary,
+  fetchSpot,
+  validateTrade,
+  handleMessage,
+  generateCoachingLine,
+  postMarketNudge,
+  buildScorecardMessage,
+  LOT_SIZES,
+} = engine;
+
+const freshCtx = () => ({ memory: {}, pendingTrade: null, lastTrade: null });
+
+// Live spots fetched once; strike choices derive from them so the plausibility
+// band never goes stale as the index moves.
+let niftySpot = null;
+let bankniftySpot = null;
+before(async () => {
+  [niftySpot, bankniftySpot] = await Promise.all([fetchSpot("NIFTY"), fetchSpot("BANKNIFTY")]);
+});
+const niftyStrike = () => (niftySpot ? Math.round(niftySpot / 50) * 50 : 24300);
+const bankniftyStrike = () => (bankniftySpot ? Math.round(bankniftySpot / 100) * 100 : 57900);
+
+// ---------------------------------------------------------------------------
+// P&L math
+// ---------------------------------------------------------------------------
+
+test("computePnl: long option profit = (exit-entry) * lots * lotSize", () => {
+  const pnl = computePnl({ instrument: "NIFTY", side: "buy", lots: 2, entry: 120, exit: 150 });
+  assert.equal(pnl, (150 - 120) * 2 * LOT_SIZES.NIFTY); // 4500
+});
+
+test("computePnl: short (sell) flips the sign — sell high, cover low is a profit", () => {
+  const pnl = computePnl({ instrument: "BANKNIFTY", side: "sell", lots: 2, entry: 210, exit: 150 });
+  assert.equal(pnl, (210 - 150) * 2 * LOT_SIZES.BANKNIFTY); // +4200
+});
+
+test("computePnl: unsupported instrument (no lot size) returns null", () => {
+  assert.equal(computePnl({ instrument: "RELIANCE", side: "buy", lots: 1, entry: 100, exit: 120 }), null);
+});
+
+// ---------------------------------------------------------------------------
+// Offline parser
+// ---------------------------------------------------------------------------
+
+test("localParse: full short trade with '-13k' stated loss", () => {
+  const r = localParse("sold 2 lots BANKNIFTY 48000 CE at 210, covered at 150, lost 13k");
+  assert.equal(r.instrument, "BANKNIFTY");
+  assert.equal(r.option_type, "CE");
+  assert.equal(r.side, "sell");
+  assert.equal(r.lots, 2);
+  assert.equal(r.strike, 48000);
+  assert.equal(r.entry, 210);
+  assert.equal(r.exit, 150);
+  assert.equal(r.stated_pnl, -13000);
+  assert.equal(r.is_trade, true);
+});
+
+test("localParse: 'bought … sold at' keeps the opening side = buy", () => {
+  const r = localParse("bought 1 lot nifty 24300 pe at 110 sold at 95");
+  assert.equal(r.side, "buy");
+  assert.equal(r.entry, 110);
+  assert.equal(r.exit, 95);
+});
+
+test("looksLikeQuestion: tips question yes, trade message no", () => {
+  assert.equal(looksLikeQuestion("should i buy nifty tomorrow?"), true);
+  assert.equal(looksLikeQuestion("bought 2 lots nifty 24300 ce at 120, exited 150"), false);
+});
+
+test("tradeSignature is stable and uppercased", () => {
+  const t = { instrument: "nifty", strike: 24300, option_type: "CE", side: "buy", lots: 2, entry: 120, exit: 150 };
+  assert.equal(tradeSignature(t), "NIFTY|24300|CE|BUY|2|120|150");
+});
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+test("validateTrade: non-positive entry and fractional lots are hard errors", async () => {
+  const { hardErrors } = await validateTrade({
+    instrument: "NIFTY", strike: 24300, option_type: "CE", side: "buy",
+    lots: 1.5, entry: -5, exit: 150, stated_pnl: null, is_trade: true,
+  });
+  assert.ok(hardErrors.some((r) => r.includes("entry price")));
+  assert.ok(hardErrors.some((r) => r.includes("whole number")));
+});
+
+test("validateTrade: strike far from the live index level is held (live Yahoo)", async (t) => {
+  if (!niftySpot) return t.skip("Yahoo unreachable — spot check skipped by design");
+  const { holdReasons } = await validateTrade({
+    instrument: "NIFTY", strike: Math.round(niftySpot * 2), option_type: "CE", side: "buy",
+    lots: 1, entry: 100, exit: 120, stated_pnl: null, is_trade: true,
+  });
+  assert.ok(holdReasons.some((r) => r.includes("looks far from the current NIFTY level")));
+});
+
+test("fetchSpot: NIFTY returns a live number (Yahoo reachable)", async (t) => {
+  if (!niftySpot) return t.skip("Yahoo unreachable in this environment");
+  assert.equal(typeof niftySpot, "number");
+  assert.ok(niftySpot > 1000);
+});
+
+// ---------------------------------------------------------------------------
+// handleMessage orchestration (offline parse path)
+// ---------------------------------------------------------------------------
+
+test("handleMessage: /help replies with journal positioning, logs nothing", async () => {
+  const res = await handleMessage("/help", freshCtx());
+  assert.match(res.reply, /Better Trader/);
+  assert.equal(res.tradeToLog, undefined);
+});
+
+test("handleMessage: tips question gets the journal-only refusal", async () => {
+  const res = await handleMessage("what's your view on nifty tomorrow?", freshCtx());
+  assert.match(res.reply, /not a tips or market-view bot/);
+  assert.equal(res.tradeToLog, undefined);
+});
+
+test("handleMessage: partial trade asks for exactly the missing fields, logs nothing", async () => {
+  const res = await handleMessage(`bought nifty ${niftyStrike()} ce`, freshCtx());
+  assert.match(res.reply, /Almost there/);
+  assert.match(res.reply, /lots/);
+  assert.match(res.reply, /entry price/);
+  assert.match(res.reply, /exit price/);
+  assert.equal(res.tradeToLog, undefined);
+});
+
+test("handleMessage: clean trade logs with computed P&L", async () => {
+  const res = await handleMessage(
+    `sold 2 lots BANKNIFTY ${bankniftyStrike()} PE at 210, covered at 150`,
+    freshCtx()
+  );
+  assert.match(res.reply, /\*Logged:\*/);
+  assert.ok(res.tradeToLog);
+  assert.equal(res.tradeToLog.computed_pnl, (210 - 150) * 2 * LOT_SIZES.BANKNIFTY);
+  assert.equal(res.tradeToLog.final_pnl, res.tradeToLog.computed_pnl);
+});
+
+test("handleMessage: stated P&L far from computed is logged but flagged", async () => {
+  const res = await handleMessage(
+    `sold 2 lots BANKNIFTY ${bankniftyStrike()} PE at 210, covered at 150, made 15000`,
+    freshCtx()
+  );
+  assert.ok(res.tradeToLog);
+  assert.match(res.reply, /differs from the computed one/);
+  assert.equal(res.tradeToLog.stated_pnl, 15000);
+  assert.equal(res.tradeToLog.final_pnl, 15000); // trader's figure wins
+  assert.equal(res.tradeToLog.computed_pnl, 4200);
+});
+
+test("handleMessage: stated loss vs computed profit flags a sign flip", async () => {
+  const res = await handleMessage(
+    `sold 2 lots BANKNIFTY ${bankniftyStrike()} PE at 210, covered at 150, lost 5000`,
+    freshCtx()
+  );
+  assert.ok(res.tradeToLog);
+  assert.match(res.reply, /opposite directions/);
+  assert.equal(res.tradeToLog.final_pnl, -5000);
+});
+
+test("handleMessage: scratched trade (entry == exit) is held, confirm logs ₹0", async () => {
+  const ctx = freshCtx();
+  const held = await handleMessage(`bought 1 lot NIFTY ${niftyStrike()} CE at 100, exited at 100`, ctx);
+  assert.match(held.reply, /scratched trade/);
+  assert.equal(held.tradeToLog, undefined);
+  assert.ok(held.pendingTrade);
+
+  ctx.pendingTrade = held.pendingTrade;
+  const confirmed = await handleMessage("confirm", ctx);
+  assert.ok(confirmed.tradeToLog);
+  assert.equal(confirmed.tradeToLog.final_pnl, 0);
+  assert.equal(confirmed.pendingTrade, null); // cleared after logging
+});
+
+test("handleMessage: duplicate of the last logged trade is held with 🔁", async () => {
+  const text = `bought 2 lots NIFTY ${niftyStrike()} CE at 120, exited at 150`;
+  const ctx = freshCtx();
+  const first = await handleMessage(text, ctx);
+  assert.ok(first.tradeToLog);
+
+  ctx.lastTrade = { signature: first.tradeToLog.signature };
+  const dup = await handleMessage(text, ctx);
+  assert.equal(dup.tradeToLog, undefined);
+  assert.match(dup.reply, /🔁/);
+});
+
+test("handleMessage: absurd lot count (>500) is held for confirmation", async () => {
+  const res = await handleMessage(`bought 501 lots NIFTY ${niftyStrike()} CE at 100, exited at 120`, freshCtx());
+  assert.equal(res.tradeToLog, undefined);
+  assert.match(res.reply, /unusually large/);
+});
+
+test("handleMessage: fractional lots are hard-rejected", async () => {
+  const res = await handleMessage(`bought 1.5 lots NIFTY ${niftyStrike()} CE at 100, exited at 120`, freshCtx());
+  assert.equal(res.tradeToLog, undefined);
+  assert.match(res.reply, /whole number/);
+});
+
+test("handleMessage: unsupported instrument logs with no computed P&L + a note", async () => {
+  const res = await handleMessage("bought 1 lot RELIANCE 2800 CE at 100, sold at 120", freshCtx());
+  assert.ok(res.tradeToLog);
+  assert.equal(res.tradeToLog.computed_pnl, null);
+  assert.match(res.reply, /no lot size on record/i);
+});
+
+test("handleMessage: unparseable non-trade with no AI available says parser unavailable", async () => {
+  const res = await handleMessage("hello there my friend", freshCtx());
+  assert.match(res.reply, /Couldn't reach the parser/);
+  assert.equal(res.tradeToLog, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// Summaries / nudges
+// ---------------------------------------------------------------------------
+
+test("journalSummary: net P&L, win rate, best/worst setup", () => {
+  const stats = journalSummary([
+    { final_pnl: 4500, setup: "momentum", plan_adherent: true },
+    { final_pnl: -2000, setup: "reversal", plan_adherent: false },
+  ]);
+  assert.equal(stats.count, 2);
+  assert.equal(stats.netPnl, 2500);
+  assert.equal(stats.winRate, 50);
+  assert.equal(stats.bestSetup, "momentum");
+  assert.equal(stats.worstSetup, "reversal");
+  assert.equal(stats.planAdherentPct, 50);
+});
+
+test("generateCoachingLine: falls back to the default line with no AI keys", async () => {
+  const line = await generateCoachingLine({}, []);
+  assert.match(line, /journaling/i);
+});
+
+test("postMarketNudge: empty day asks for trades", () => {
+  assert.match(postMarketNudge({ count: 0, netPnl: 0, winRate: 0 }), /Nothing logged today/);
+});
+
+test("buildScorecardMessage includes stats and coaching line", () => {
+  const msg = buildScorecardMessage("Aryan", journalSummary([{ final_pnl: 1000, setup: null, plan_adherent: null }]), "Keep it up.");
+  assert.match(msg, /Weekly Scorecard/);
+  assert.match(msg, /₹1,000/);
+  assert.match(msg, /Keep it up\./);
+});

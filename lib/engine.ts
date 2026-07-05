@@ -180,11 +180,22 @@ function openrouterClient(): OpenAI {
   });
 }
 
+// Central Anthropic config — the ONLY place ANTHROPIC_API_KEY is read.
 // Same model + max_tokens the CC prototype pins for this parse task.
+const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001";
 
+if (!ANTHROPIC_API_KEY) {
+  // Loud, but not fatal: the OpenRouter → localParse fallback chain keeps the
+  // journal alive without Claude, so a missing key degrades rather than crashes.
+  console.error(
+    "engine: ANTHROPIC_API_KEY is not set — Claude parsing is DISABLED. " +
+      "Set it in .env.local (dev) or the Vercel project env (prod) to enable the primary parser."
+  );
+}
+
 function anthropicClient(): Anthropic {
-  return new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+  return new Anthropic({ apiKey: ANTHROPIC_API_KEY });
 }
 
 function anthropicText(msg: Anthropic.Message): string {
@@ -324,7 +335,7 @@ export async function parseWithAI(
   text: string,
   memory: Record<string, unknown> = {}
 ): Promise<TradeRecord | null> {
-  if (process.env.ANTHROPIC_API_KEY) {
+  if (ANTHROPIC_API_KEY) {
     try {
       return await parseWithClaude(text, memory);
     } catch (err) {
@@ -393,7 +404,14 @@ export function localParse(text: string): TradeRecord {
   }
 
   const firstNumAfter = (keywords: string): number | null => {
-    const re = new RegExp("(?:" + keywords + ")\\b[^\\d]{0,8}(\\d+(?:\\.\\d+)?)(?!\\s*lots?\\b)", "g");
+    // Skip lot counts ("2 lots") and strike positions ("24300 ce") — a number
+    // that names the contract is never an entry/exit price.
+    // (?!\.?\d) pins the match to the WHOLE number so backtracking can't
+    // shave digits off to sneak past the lookaheads that follow.
+    const re = new RegExp(
+      "(?:" + keywords + ")\\b[^\\d]{0,8}(\\d+(?:\\.\\d+)?)(?!\\.?\\d)(?!\\s*lots?\\b)(?!\\s*(?:ce|pe|call|put)\\b)",
+      "g"
+    );
     const m = re.exec(t);
     return m ? toNum(m[1]) : null;
   };
@@ -427,7 +445,10 @@ export function localParse(text: string): TradeRecord {
 
   const is_trade =
     (entry != null && exit != null) ||
-    (instrument != null && option_type != null && (entry != null || exit != null || stated_pnl != null));
+    (instrument != null && option_type != null && (entry != null || exit != null || stated_pnl != null)) ||
+    // A side verb + contract ("bought nifty 24300 ce") is a partial trade the
+    // missing-fields flow should pick up, even before any price is given.
+    (instrument != null && option_type != null && side != null && (strike != null || lots != null));
 
   return {
     instrument, strike, option_type, side, lots, entry, exit,
@@ -448,6 +469,9 @@ const TIP_PATTERNS =
 export function looksLikeQuestion(text: string): boolean {
   const t = text.trim();
   if (!t) return false;
+  // A tips-shaped ask with no numbers can't be a trade log, even when it
+  // contains a trade verb ("should i buy nifty tomorrow?").
+  if (TIP_PATTERNS.test(t) && !/\d/.test(t)) return true;
   if (TRADE_VERBS.test(t)) return false;
   if (TIP_PATTERNS.test(t)) return true;
   if (t.endsWith("?") && !/\d/.test(t)) return true;
@@ -833,7 +857,7 @@ export async function generateCoachingLine(
   const summary = journalSummary(trades);
   const userContent = JSON.stringify({ memory, weekSummary: summary, trades });
 
-  if (process.env.ANTHROPIC_API_KEY) {
+  if (ANTHROPIC_API_KEY) {
     try {
       const msg = await anthropicClient().messages.create({
         model: ANTHROPIC_MODEL,
