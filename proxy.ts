@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 
-// HTTP Basic Auth for the dashboard and its API routes. The WhatsApp webhook
-// and the Vercel crons are excluded via the matcher below — they carry their
-// own auth (Meta's X-Hub-Signature-256 / CRON_SECRET). Fails closed: if
-// ADMIN_PASSWORD isn't configured, nothing behind the proxy is served.
+// HTTP Basic Auth for the ADMIN dashboard (/admin) and its API routes. The
+// public marketing site, customer auth/dashboard APIs, the WhatsApp webhook
+// and the Vercel crons are all outside the matcher — customer routes carry
+// their own session-cookie auth (lib/auth.ts), webhook/crons carry Meta's
+// X-Hub-Signature-256 / CRON_SECRET. Fails closed: if ADMIN_PASSWORD isn't
+// configured, nothing behind the proxy is served.
 const REALM = 'Basic realm="Better Trader dashboard", charset="UTF-8"';
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -38,5 +40,5 @@ export function proxy(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!api/webhook|api/cron|_next|favicon.ico).*)"],
+  matcher: ["/admin/:path*", "/admin", "/api/conversations/:path*", "/api/conversations"],
 };

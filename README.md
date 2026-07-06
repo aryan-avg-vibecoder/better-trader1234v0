@@ -174,3 +174,29 @@ up…"), so a dropped confirmation is never lost.
 ```bash
 npm run build
 ```
+
+## 7. Customer website (added 2026-07-06)
+
+Public site + customer accounts, built with shadcn/ui (radix-nova, Tailwind v4), dark
+emerald theme (dark-only; tokens in `app/globals.css` `:root`). Design source: `btphoto/`.
+
+- `/` — marketing landing + pricing (₹0 free beta live; ₹499 Pro / ₹999 Elite "coming soon").
+- `/signup`, `/login` — customer auth (name, email, +91 WhatsApp number, broker, password).
+- `/welcome` — post-signup: bot-registration status, free-now messaging.
+- `/dashboard` — the customer's own journal: stat cards, equity curve (recharts), P&L by
+  setup, discipline streak, daily/weekly journal tabs, weekly baseline report with
+  deterministic coach notes, CSV export. Polls every 15s so bot-logged trades appear live.
+- **Admin dashboard moved `/` → `/admin`** (same Basic Auth; `proxy.ts` matcher now covers
+  only `/admin` and `/api/conversations*`).
+
+**Accounts have no `users` table** (no schema change needed): the account lives on the
+customer's `conversations` row in `memory.account` `{passwordHash (scrypt), broker, plan,
+signedUpAt, welcomeSend}` — one phone = one account = one bot conversation. Sessions are
+HMAC-signed `bt_session` cookies (`lib/auth.ts`; secret = `AUTH_SECRET` →
+`META_APP_SECRET` → service-role key fallback). Signup immediately (at that IST moment)
+sends the WhatsApp welcome via `sendWhatsAppMessage` (best-effort: on the test WABA,
+non-allowlisted numbers get Meta error 131030 and the UI shows "bot will text you soon")
+and a `sendAdminAlert` new-signup ping to `ALERT_PHONE`.
+
+New API routes: `POST /api/auth/signup|login|logout`, `GET /api/me`, `GET /api/me/journal`
+(analytics in `lib/journal.ts`, IST day/week grouping — tested in `tests/journal.test.mjs`).

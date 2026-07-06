@@ -1,0 +1,130 @@
+<svg viewBox="0 0 1440 900" xmlns="http://www.w3.org/2000/svg" font-family="Arial, Helvetica, sans-serif">
+  <rect width="1440" height="900" fill="#0a0f13"/>
+
+  <!-- top bar -->
+  <rect x="0" y="0" width="1440" height="64" fill="#0b1116"/>
+  <line x1="0" y1="64" x2="1440" y2="64" stroke="#1a252c"/>
+  <rect x="24" y="17" width="30" height="30" rx="8" fill="#14e08a"/>
+  <path d="M31 39 L37 25 L43 35 L47 28" stroke="#0a0f13" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="66" y="38" fill="#e9f0f4" font-size="16" font-weight="bold" letter-spacing="1">BETTER TRADER</text>
+  <text x="1300" y="38" fill="#5f6f78" font-size="13">Step 2 of 3</text>
+
+  <!-- ===== STEPPER ===== -->
+  <g transform="translate(0,110)">
+    <line x1="360" y1="20" x2="720" y2="20" stroke="#14e08a" stroke-width="2"/>
+    <line x1="720" y1="20" x2="1080" y2="20" stroke="#243541" stroke-width="2"/>
+
+    <circle cx="360" cy="20" r="16" fill="#14e08a"/>
+    <path d="M353 20 l5 5 l9 -10" stroke="#04140d" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="360" y="58" fill="#93a3ad" font-size="13" text-anchor="middle">Verify number</text>
+
+    <circle cx="720" cy="20" r="16" fill="#14e08a"/>
+    <text x="720" y="25" fill="#04140d" font-size="13" font-weight="bold" text-anchor="middle">2</text>
+    <text x="720" y="58" fill="#e9f0f4" font-size="13" font-weight="bold" text-anchor="middle">Customize your bot</text>
+
+    <circle cx="1080" cy="20" r="16" fill="#141f26" stroke="#243541"/>
+    <text x="1080" y="25" fill="#5f6f78" font-size="13" text-anchor="middle">3</text>
+    <text x="1080" y="58" fill="#5f6f78" font-size="13" text-anchor="middle">Go live</text>
+  </g>
+
+  <text x="720" y="232" fill="#e9f0f4" font-size="30" font-weight="bold" text-anchor="middle">Make the bot sound like your coach</text>
+  <text x="720" y="264" fill="#93a3ad" font-size="15" text-anchor="middle">Set the persona and nudge schedule. You can change it anytime.</text>
+
+  <!-- ===== LEFT: FORM ===== -->
+  <g transform="translate(120,310)">
+    <rect x="0" y="0" width="620" height="500" rx="16" fill="#0f171d" stroke="#223039"/>
+
+    <text x="32" y="48" fill="#93a3ad" font-size="13">Bot name</text>
+    <rect x="32" y="60" width="556" height="46" rx="10" fill="#0a1116" stroke="#243541"/>
+    <text x="48" y="88" fill="#e9f0f4" font-size="14">Coach</text>
+
+    <text x="32" y="142" fill="#93a3ad" font-size="13">Tone</text>
+    <g transform="translate(32,154)">
+      <rect x="0" y="0" width="132" height="40" rx="9" fill="#14e08a"/>
+      <text x="66" y="25" fill="#04140d" font-size="13" font-weight="bold" text-anchor="middle">Supportive</text>
+      <rect x="144" y="0" width="132" height="40" rx="9" fill="#0a1116" stroke="#243541"/>
+      <text x="210" y="25" fill="#93a3ad" font-size="13" text-anchor="middle">Direct</text>
+      <rect x="288" y="0" width="132" height="40" rx="9" fill="#0a1116" stroke="#243541"/>
+      <text x="354" y="25" fill="#93a3ad" font-size="13" text-anchor="middle">Tough love</text>
+    </g>
+
+    <text x="32" y="248" fill="#93a3ad" font-size="13">Language</text>
+    <g transform="translate(32,260)">
+      <rect x="0" y="0" width="132" height="40" rx="9" fill="#14e08a"/>
+      <text x="66" y="25" fill="#04140d" font-size="13" font-weight="bold" text-anchor="middle">Hinglish</text>
+      <rect x="144" y="0" width="132" height="40" rx="9" fill="#0a1116" stroke="#243541"/>
+      <text x="210" y="25" fill="#93a3ad" font-size="13" text-anchor="middle">English</text>
+      <rect x="288" y="0" width="132" height="40" rx="9" fill="#0a1116" stroke="#243541"/>
+      <text x="354" y="25" fill="#93a3ad" font-size="13" text-anchor="middle">हिंदी</text>
+    </g>
+
+    <text x="32" y="354" fill="#93a3ad" font-size="13">Nudge schedule</text>
+    <g transform="translate(32,368)">
+      <!-- premarket -->
+      <rect x="0" y="0" width="270" height="64" rx="10" fill="#0a1116" stroke="#243541"/>
+      <text x="16" y="26" fill="#e9f0f4" font-size="13">Pre-market plan</text>
+      <text x="16" y="48" fill="#5f6f78" font-size="12" font-family="monospace">08:45 IST</text>
+      <rect x="220" y="20" width="36" height="20" rx="10" fill="#14e08a"/><circle cx="246" cy="30" r="8" fill="#04140d"/>
+      <!-- postmarket -->
+      <rect x="286" y="0" width="270" height="64" rx="10" fill="#0a1116" stroke="#243541"/>
+      <text x="302" y="26" fill="#e9f0f4" font-size="13">Post-market review</text>
+      <text x="302" y="48" fill="#5f6f78" font-size="12" font-family="monospace">15:45 IST</text>
+      <rect x="506" y="20" width="36" height="20" rx="10" fill="#14e08a"/><circle cx="532" cy="30" r="8" fill="#04140d"/>
+    </g>
+    <g transform="translate(32,444)">
+      <rect x="0" y="0" width="556" height="30" rx="8" fill="none"/>
+      <rect x="0" y="4" width="20" height="20" rx="5" fill="#14e08a"/>
+      <path d="M5 14 l4 4 l8 -9" stroke="#04140d" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="32" y="20" fill="#93a3ad" font-size="13">Send a weekly scorecard every Sunday evening</text>
+    </g>
+  </g>
+
+  <!-- ===== RIGHT: LIVE PREVIEW ===== -->
+  <g transform="translate(820,310)">
+    <text x="0" y="-6" fill="#5f6f78" font-size="12" letter-spacing="1">LIVE PREVIEW</text>
+    <rect x="0" y="10" width="500" height="500" rx="20" fill="#0f171d" stroke="#223039"/>
+
+    <!-- phone -->
+    <g transform="translate(120,40)">
+      <rect x="0" y="0" width="260" height="440" rx="30" fill="#050809" stroke="#223039" stroke-width="2"/>
+      <rect x="10" y="10" width="240" height="420" rx="22" fill="#0b141a"/>
+      <rect x="10" y="10" width="240" height="52" rx="22" fill="#111b21"/>
+      <rect x="10" y="40" width="240" height="22" fill="#111b21"/>
+      <circle cx="38" cy="36" r="14" fill="#14e08a"/>
+      <path d="M32 42 L36 30 L40 38 L43 33" stroke="#0a0f13" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="60" y="32" fill="#e9f0f4" font-size="12" font-weight="bold">Coach</text>
+      <text x="60" y="48" fill="#7fe3b8" font-size="9">online</text>
+
+      <!-- premarket nudge -->
+      <rect x="20" y="78" width="200" height="70" rx="12" fill="#1d2a32"/>
+      <text x="34" y="100" fill="#e9f0f4" font-size="10.5">Good morning  Kal 2 green</text>
+      <text x="34" y="116" fill="#e9f0f4" font-size="10.5">BO-retests the — aaj bhi plan</text>
+      <text x="34" y="132" fill="#e9f0f4" font-size="10.5">pe stick karo. Levels ready?</text>
+
+      <!-- user -->
+      <rect x="70" y="158" width="150" height="34" rx="12" fill="#134d33"/>
+      <text x="84" y="179" fill="#dff7ec" font-size="10.5">Ready. 24500 CE watch.</text>
+
+      <!-- bot confirm -->
+      <rect x="20" y="202" width="200" height="82" rx="12" fill="#1d2a32"/>
+      <text x="34" y="224" fill="#e9f0f4" font-size="10.5">Logged ✓ NIFTY 24500 CE</text>
+      <text x="34" y="242" fill="#93a3ad" font-size="10.5">2 lots · 118 → 146</text>
+      <text x="34" y="264" fill="#14e08a" font-size="12" font-weight="bold" font-family="monospace">+₹4,200</text>
+      <text x="120" y="264" fill="#5f6f78" font-size="9">plan-adherent</text>
+
+      <rect x="20" y="392" width="220" height="30" rx="15" fill="#111b21"/>
+      <text x="36" y="411" fill="#5f6f78" font-size="10">Message Coach</text>
+      <circle cx="224" cy="407" r="11" fill="#14e08a"/>
+    </g>
+    <text x="250" y="502" fill="#5f6f78" font-size="11" text-anchor="middle">Updates as you edit the settings on the left</text>
+  </g>
+
+  <!-- ===== FOOTER ACTIONS ===== -->
+  <g transform="translate(0,840)">
+    <text x="120" y="6" fill="#5f6f78" font-size="13">← Back</text>
+    <rect x="1050" y="-18" width="130" height="44" rx="10" fill="none" stroke="#2a3a44"/>
+    <text x="1115" y="9" fill="#93a3ad" font-size="14" text-anchor="middle">Skip for now</text>
+    <rect x="1190" y="-18" width="130" height="44" rx="10" fill="#14e08a"/>
+    <text x="1255" y="9" fill="#04140d" font-size="14" font-weight="bold" text-anchor="middle">Go live →</text>
+  </g>
+</svg>

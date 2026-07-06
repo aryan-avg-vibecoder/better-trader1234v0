@@ -1,0 +1,89 @@
+<svg viewBox="0 0 1440 900" xmlns="http://www.w3.org/2000/svg" font-family="Arial, Helvetica, sans-serif">
+  <defs>
+    <linearGradient id="brandBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1f17"/>
+      <stop offset="1" stop-color="#0a0f13"/>
+    </linearGradient>
+    <linearGradient id="eq2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#14e08a" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#14e08a" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1440" height="900" fill="#0a0f13"/>
+
+  <!-- ===== LEFT BRAND PANEL ===== -->
+  <rect x="0" y="0" width="620" height="900" fill="url(#brandBg)"/>
+  <g>
+    <rect x="72" y="72" width="34" height="34" rx="9" fill="#14e08a"/>
+    <path d="M80 96 L87 78 L94 90 L99 82" stroke="#0a0f13" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="120" y="96" fill="#e9f0f4" font-size="20" font-weight="bold" letter-spacing="1">BETTER TRADER</text>
+
+    <text x="72" y="320" fill="#e9f0f4" font-size="42" font-weight="bold">Discipline,</text>
+    <text x="72" y="374" fill="#e9f0f4" font-size="42" font-weight="bold">one text at a time.</text>
+    <text x="72" y="424" fill="#93a3ad" font-size="17">Log in to see every trade you've journaled on</text>
+    <text x="72" y="450" fill="#93a3ad" font-size="17">WhatsApp — win rate, best setups, and P&amp;L.</text>
+
+    <!-- mini terminal card -->
+    <g transform="translate(72,510)">
+      <rect x="0" y="0" width="440" height="230" rx="16" fill="#0f171d" stroke="#1c2a32"/>
+      <circle cx="24" cy="26" r="5" fill="#ff5c5c"/><circle cx="42" cy="26" r="5" fill="#f6c453"/><circle cx="60" cy="26" r="5" fill="#14e08a"/>
+      <text x="24" y="70" fill="#5f6f78" font-size="12" letter-spacing="2">30-DAY EQUITY</text>
+      <text x="24" y="104" fill="#14e08a" font-size="30" font-weight="bold" font-family="monospace">+₹1,24,600</text>
+      <path d="M24 200 L80 188 L130 194 L180 168 L230 176 L290 150 L350 132 L416 108" fill="none" stroke="#14e08a" stroke-width="2.5"/>
+      <path d="M24 200 L80 188 L130 194 L180 168 L230 176 L290 150 L350 132 L416 108 L416 210 L24 210 Z" fill="url(#eq2)"/>
+    </g>
+
+    <text x="72" y="800" fill="#5f6f78" font-size="13">"It's a journal, not a tips bot." — Never a buy/sell call.</text>
+  </g>
+
+  <!-- ===== RIGHT FORM ===== -->
+  <g transform="translate(760,0)">
+    <!-- tabs -->
+    <g transform="translate(0,190)">
+      <rect x="0" y="0" width="440" height="48" rx="10" fill="#0f171d" stroke="#1c2a32"/>
+      <rect x="6" y="6" width="214" height="36" rx="8" fill="#14e08a"/>
+      <text x="113" y="30" fill="#04140d" font-size="14" font-weight="bold" text-anchor="middle">Create account</text>
+      <text x="330" y="30" fill="#93a3ad" font-size="14" text-anchor="middle">Log in</text>
+    </g>
+
+    <text x="0" y="300" fill="#e9f0f4" font-size="30" font-weight="bold">Start your journal</text>
+    <text x="0" y="332" fill="#93a3ad" font-size="15">Two minutes to connect. First 15 trades free.</text>
+
+    <!-- name -->
+    <text x="0" y="386" fill="#93a3ad" font-size="13">Full name</text>
+    <rect x="0" y="398" width="440" height="48" rx="10" fill="#0f171d" stroke="#243541"/>
+    <text x="16" y="427" fill="#5f6f78" font-size="14">Aryan Jain</text>
+
+    <!-- email -->
+    <text x="0" y="474" fill="#93a3ad" font-size="13">Email</text>
+    <rect x="0" y="486" width="440" height="48" rx="10" fill="#0f171d" stroke="#243541"/>
+    <text x="16" y="515" fill="#5f6f78" font-size="14">name@email.com</text>
+
+    <!-- whatsapp number -->
+    <text x="0" y="562" fill="#93a3ad" font-size="13">WhatsApp number</text>
+    <rect x="0" y="574" width="440" height="48" rx="10" fill="#0f171d" stroke="#243541"/>
+    <rect x="6" y="580" width="66" height="36" rx="8" fill="#141f26"/>
+    <text x="20" y="603" fill="#e9f0f4" font-size="14">+91</text>
+    <text x="86" y="603" fill="#5f6f78" font-size="14">98765 43210</text>
+    <text x="0" y="644" fill="#5f6f78" font-size="12">This is where your bot texts you. We verify it in the next step.</text>
+
+    <!-- password -->
+    <text x="0" y="686" fill="#93a3ad" font-size="13">Password</text>
+    <rect x="0" y="698" width="440" height="48" rx="10" fill="#0f171d" stroke="#243541"/>
+    <text x="16" y="727" fill="#5f6f78" font-size="14">••••••••••</text>
+    <text x="400" y="727" fill="#5f6f78" font-size="12">show</text>
+
+    <!-- submit -->
+    <rect x="0" y="770" width="440" height="52" rx="11" fill="#14e08a"/>
+    <text x="220" y="803" fill="#04140d" font-size="16" font-weight="bold" text-anchor="middle">Create account &amp; connect WhatsApp →</text>
+
+    <!-- divider -->
+    <line x1="0" y1="848" x2="185" y2="848" stroke="#1c2a32"/>
+    <text x="220" y="853" fill="#5f6f78" font-size="12" text-anchor="middle">or</text>
+    <line x1="255" y1="848" x2="440" y2="848" stroke="#1c2a32"/>
+
+    <rect x="0" y="866" width="440" height="26" rx="8" fill="none"/>
+    <text x="220" y="884" fill="#93a3ad" font-size="13" text-anchor="middle">Already journaling with us?  <tspan fill="#14e08a" font-weight="bold">Log in</tspan></text>
+  </g>
+</svg>
