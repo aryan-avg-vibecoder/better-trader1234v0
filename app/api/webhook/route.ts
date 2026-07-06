@@ -290,17 +290,17 @@ async function processIncomingMessage(supabase: SupabaseClient, msg: MetaMessage
   }
 
   // If the previous reply never reached them (see below), prepend it now —
-  // their new inbound message proves the 24h window is open again.
+  // their new inbound message proves the 24h window is open again. The header
+  // is added only at send time; `combinedBody` stays undecorated so repeated
+  // failures accumulate replies without nesting headers.
   const memoryBefore = (conversation.memory ?? {}) as Record<string, unknown>;
   const undelivered = memoryBefore.undeliveredReply as { content?: string } | null | undefined;
-  let replyText = result.reply;
-  if (undelivered?.content) {
-    replyText =
-      `📬 *Catching you up — this reply couldn't be delivered earlier:*\n${undelivered.content}\n\n———\n\n${result.reply}`.slice(
-        0,
-        3900
-      );
-  }
+  const combinedBody = undelivered?.content
+    ? `${undelivered.content}\n\n———\n\n${result.reply}`.slice(0, 3500)
+    : result.reply;
+  const replyText = undelivered?.content
+    ? `📬 *Catching you up — this couldn't be delivered earlier:*\n${combinedBody}`.slice(0, 3900)
+    : result.reply;
 
   const memoryAfter: Record<string, unknown> = { ...memoryBefore, ...(result.memoryPatch ?? {}) };
   if (undelivered) memoryAfter.undeliveredReply = null;
@@ -333,7 +333,7 @@ async function processIncomingMessage(supabase: SupabaseClient, msg: MetaMessage
       .update({
         memory: {
           ...memoryAfter,
-          undeliveredReply: { content: replyText.slice(0, 3000), at: new Date().toISOString() },
+          undeliveredReply: { content: combinedBody.slice(0, 3000), at: new Date().toISOString() },
         },
       })
       .eq("id", conversation.id);
