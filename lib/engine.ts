@@ -92,6 +92,13 @@ export interface LastTradeRef {
   row?: LoggedTradeRow | null;
 }
 
+// A trade row that is still open (entry logged, exit null) — close intent
+// ("sold those at 146") resolves against these.
+export interface OpenTradeRef {
+  id: string;
+  row: LoggedTradeRow;
+}
+
 export interface ConversationContext {
   memory: Record<string, unknown>;
   pendingTrade: PendingTradeState | null;
@@ -101,6 +108,11 @@ export interface ConversationContext {
   // Last N messages (oldest first) — gives the parser conversational memory
   // so follow-ups ("ce, 5, 120, 100") resolve against what was just asked.
   history?: ChatTurn[];
+  // Currently-open trades (exit null), newest first.
+  openTrades?: OpenTradeRef[];
+  // Full journal (ascending, with timestamps) — supplied only when the
+  // message is a `journal`/`stats` command, so normal messages stay cheap.
+  recentTrades?: Array<LoggedTradeRow & { created_at: string }>;
 }
 
 export interface EngineResult {
@@ -121,6 +133,8 @@ export interface JournalStats {
   bestSetup: string | null;
   worstSetup: string | null;
   planAdherentPct: number | null;
+  // Trades still open (exit null) — excluded from netPnl/winRate.
+  openCount: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -914,7 +928,9 @@ export function isAcknowledgment(text: string): boolean {
   if (!raw) return false;
   // Emoji-only messages ("👍", "🙏🙏") are acknowledgments.
   const noEmoji = raw.replace(/[\p{Extended_Pictographic}\p{Emoji_Component}\u200d\ufe0f]/gu, "").trim();
-  if (!noEmoji) return true;
+  // Digits are \p{Emoji_Component} (keycap parts), so a bare "146" strips to
+  // empty too — a number is a price answer, never an ack.
+  if (!noEmoji) return !/[0-9]/.test(raw);
   const words = noEmoji
     .toLowerCase()
     .replace(/[^a-z ]/g, " ")
@@ -953,6 +969,125 @@ const CORRECTION_INTENT_RE =
 
 const CORRECTION_HELP_REPLY =
   'I can fix your last trade — tell me like: *"exit was 250 not 150"*, *"3 lots not 2"*, or *"it was a PE not CE"*. To remove it entirely, reply *undo*.';
+
+// ---------------------------------------------------------------------------
+// Open-trade lifecycle — a trade with an entry but no exit is offered as an
+// OPEN position ("still holding?"); `yes` logs it open (exit null), `no`
+// asks for the exit price, and a later "sold those at 146" closes it.
+// ---------------------------------------------------------------------------
+
+const OPEN_YES_RE =
+  /^(?:yes|yeah|yep|ya|haan|ha|sure|open|its open|it'?s open|still open|keep (?:it )?open|log (?:it )?(?:as )?open|still holding|holding|running)[!. ]*$/i;
+const OPEN_NO_RE =
+  /^(?:no|nope|nah|not open|closed|its closed|it'?s closed|squared (?:off|up)|already (?:closed|exited|out)|exited)[!. ]*$/i;
+
+// Verbs that mean "I squared off" — buy-side closes ("sold", "booked") and
+// short-covering closes ("covered", "bought back") both included.
+const CLOSE_VERB_RE =
+  /\b(?:sold|sell|selling|covered?|cover|bought back|buy ?back|closed?|close|exit(?:ed|ing)?|squared?(?:\s*(?:off|up))?|booked?|out)\b/i;
+// Words that reference an existing position rather than describing a new one.
+const CLOSE_REF_RE = /\b(?:those|that|it|them|my|the (?:position|trade)|position)\b/i;
+
+function finalizeOpenTrade(trade: TradeRecord): LoggedTradeRow {
+  return {
+    instrument: trade.instrument as string,
+    strike: trade.strike,
+    option_type: trade.option_type,
+    side: trade.side,
+    lots: trade.lots,
+    entry: trade.entry,
+    exit: null,
+    stated_pnl: null,
+    computed_pnl: null,
+    final_pnl: null,
+    setup: trade.setup,
+    conviction: trade.conviction,
+    plan_adherent: trade.plan_adherent,
+    notes: trade.notes,
+    signature: tradeSignature(trade),
+    validated_against_market: false,
+  };
+}
+
+function buildOpenOfferReply(trade: TradeRecord): string {
+  return [
+    `Got it — *${tradeLabel(finalizeOpenTrade(trade))} @ ${trade.entry}*, no exit price yet.`,
+    "",
+    "Is this an *open* position (still holding)?",
+    "• Reply *yes* — I'll log it as open",
+    "• Or send the *exit price* if you've already squared off",
+  ].join("\n");
+}
+
+function buildOpenLoggedReply(row: LoggedTradeRow, optMissing: string[]): string {
+  const lines = [
+    `📖 *Logged OPEN:* ${tradeLabel(row)} @ ${row.entry}`,
+    "No exit yet — your journal shows it as *open*.",
+    `When you square off, just tell me — e.g. *"${row.side === "sell" ? "covered at 95" : "sold those at 146"}"* — and I'll close it with the P&L.`,
+  ];
+  if (optMissing.length) lines.push(`ℹ️ Logged without: ${optMissing.join(", ")}`);
+  return lines.join("\n");
+}
+
+export interface CloseIntent {
+  target: OpenTradeRef | null; // null = ambiguous between `candidates`
+  candidates: OpenTradeRef[];
+  price: number;
+  statedPnl: number | null;
+}
+
+// Deterministic close detection — runs BEFORE the AI parse whenever open
+// trades exist, so "sold those at 146" never gets misread as a new short.
+export function detectCloseIntent(text: string, openTrades: OpenTradeRef[]): CloseIntent | null {
+  if (!openTrades.length || !CLOSE_VERB_RE.test(text)) return null;
+
+  const lp = localParse(text);
+  // A message carrying BOTH prices is a complete new trade — but localParse
+  // can match ONE price under both keyword sets ("closed it at 100"), so two
+  // equal values still mean a single close price.
+  if (lp.entry !== null && lp.exit !== null && lp.entry !== lp.exit) return null;
+  // Opening verbs without "back" describe a fresh position, not a close —
+  // unless the message clearly references an existing one ("sold those…").
+  if (/\b(?:bought|buying|short(?:ed|ing)?|added|wrote)\b/i.test(text) && !/\bback\b/i.test(text) && !CLOSE_REF_RE.test(text)) {
+    return null;
+  }
+
+  // The close price: "at/@ N" wins, else the parsed price, else the last number.
+  const atMatch = text.match(/(?:\bat|@)\s*(\d+(?:\.\d+)?)/i);
+  const lastNum = text.match(/(\d+(?:\.\d+)?)(?!.*\d)/);
+  const price = atMatch ? Number(atMatch[1]) : lp.entry ?? lp.exit ?? (lastNum ? Number(lastNum[1]) : null);
+  if (price === null || price <= 0) return null;
+
+  // A 4-6 digit close price ("covered at 51050") gets misread by localParse
+  // as a strike — only treat it as a strike mention when it isn't the price.
+  const strikeMention = lp.strike !== null && lp.strike !== price ? lp.strike : null;
+
+  // Narrow by whatever contract details the message names.
+  let candidates = openTrades;
+  if (lp.instrument) candidates = candidates.filter((o) => o.row.instrument === lp.instrument);
+  if (strikeMention !== null) candidates = candidates.filter((o) => num(o.row.strike) === strikeMention);
+  if (lp.option_type) candidates = candidates.filter((o) => o.row.option_type === lp.option_type);
+  // Names a contract that isn't open → this is a new trade, not a close.
+  if (lp.instrument && candidates.length === 0) return null;
+  if (candidates.length === 0) return null;
+
+  // A named strike/lots on an unmatched contract means a fresh trade too.
+  if (!lp.instrument && (strikeMention !== null || lp.lots !== null) && !CLOSE_REF_RE.test(text)) return null;
+
+  return {
+    target: candidates.length === 1 ? candidates[0] : null,
+    candidates,
+    price,
+    statedPnl: lp.stated_pnl,
+  };
+}
+
+function buildWhichOpenTradeReply(candidates: OpenTradeRef[]): string {
+  const lines = ["You have more than one open trade — which one did you close?"];
+  candidates.forEach((c, i) => lines.push(`${i + 1}. ${tradeLabel(c.row)} @ ${c.row.entry}`));
+  lines.push("", "Name the contract (e.g. *sold the 24500 CE at 146*) and I'll close that one.");
+  return lines.join("\n");
+}
 
 export function tradeLabel(row: LoggedTradeRow): string {
   const bits = [
@@ -1069,7 +1204,15 @@ function isConfirmWord(text: string): boolean {
 // message ("ce, 5, 120, 100") can complete it instead of being misread as
 // chit-chat. Stale partials are ignored after this long.
 const PARTIAL_TTL_MS = 12 * 60 * 60 * 1000;
-const CLEAR_PARTIAL = { partialTrade: null, partialTradeMissing: null, partialTradeAt: null };
+// Clears ALL transient trade state — the remembered partial AND the pending
+// "log it as open?" offer — so a logged/discarded trade can't leak either.
+const CLEAR_PARTIAL = {
+  partialTrade: null,
+  partialTradeMissing: null,
+  partialTradeAt: null,
+  openOffer: null,
+  openOfferAt: null,
+};
 
 function hasAnyTradeField(rec: TradeRecord): boolean {
   return (
@@ -1106,6 +1249,14 @@ export async function handleMessage(text: string, ctx: ConversationContext): Pro
     return { reply: HELP_TEXT };
   }
 
+  // `journal` / `stats` — answer from their own rows, no parser round-trip.
+  // Handled before onboarding so a curious first "stats" doesn't get quizzed.
+  if (isJournalCommand(trimmed)) {
+    const traderName =
+      (typeof ctx.memory?.traderName === "string" ? (ctx.memory.traderName as string) : null) ?? ctx.name ?? null;
+    return { reply: buildJournalReply(traderName, ctx.recentTrades ?? []) };
+  }
+
   // First contact: run the onboarding interview — unless the trader opened
   // with an actual trade, in which case skip it for good and just log.
   if (!ctx.memory?.onboarded) {
@@ -1131,6 +1282,40 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
   const partialMissing = partialFresh
     ? ((ctx.memory?.partialTradeMissing as string[] | null) ?? null)
     : null;
+
+  // An entry-only trade waiting on the "log it as open?" question. It's also
+  // stored as the partial, so an exit price sent instead of yes/no completes
+  // it through the normal merge path.
+  const openOfferAtRaw = ctx.memory?.openOfferAt;
+  const openOfferAt = typeof openOfferAtRaw === "string" ? Date.parse(openOfferAtRaw) : NaN;
+  const openOfferFresh = Number.isFinite(openOfferAt) && Date.now() - openOfferAt < PARTIAL_TTL_MS;
+  const openOffer = openOfferFresh ? ((ctx.memory?.openOffer as TradeRecord | null) ?? null) : null;
+
+  if (openOffer) {
+    if (OPEN_YES_RE.test(trimmed) || isConfirmWord(trimmed)) {
+      const row = finalizeOpenTrade(openOffer);
+      return {
+        reply: buildOpenLoggedReply(row, optionalMissing(openOffer)),
+        tradeToLog: row,
+        pendingTrade: null,
+        memoryPatch: CLEAR_PARTIAL,
+      };
+    }
+    if (OPEN_NO_RE.test(trimmed)) {
+      return {
+        reply: "Got it — so it's closed. What was your *exit price*? Send just the number and I'll log the full trade.",
+        memoryPatch: {
+          // Keep the trade as the remembered partial; only the offer clears.
+          partialTrade: openOffer,
+          partialTradeMissing: ["exit price"],
+          partialTradeAt: new Date().toISOString(),
+          openOffer: null,
+          openOfferAt: null,
+        },
+      };
+    }
+    // Anything else falls through — an exit price completes the partial below.
+  }
 
   // A pending trade is waiting on `confirm` (or an equivalent word).
   if (ctx.pendingTrade && isConfirmWord(trimmed)) {
@@ -1256,19 +1441,60 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
   // whatever this new message turns out to be (a fresh trade, a question, etc).
   const clearsPending = ctx.pendingTrade ? null : undefined;
 
+  // Closing an open position ("sold those at 146", "covered at 95") — checked
+  // deterministically BEFORE the AI parse so it can't be misread as a new
+  // trade. Skipped while a partial is fresh: numbers there are completions.
+  if (!partialFresh && ctx.openTrades?.length) {
+    const close = detectCloseIntent(trimmed, ctx.openTrades);
+    if (close) {
+      if (!close.target) {
+        return { reply: buildWhichOpenTradeReply(close.candidates), pendingTrade: clearsPending };
+      }
+      const rec = rowToTradeRecord(close.target.row);
+      rec.exit = close.price;
+      if (close.statedPnl !== null) rec.stated_pnl = close.statedPnl;
+      const hardErrors = hardRejectReasons(rec);
+      if (hardErrors.length) {
+        return { reply: buildHardRejectReply(hardErrors), pendingTrade: clearsPending };
+      }
+      const row = finalizeTrade(rec);
+      const { mismatch, signFlip } = pnlMismatch(rec, row.computed_pnl);
+      return {
+        reply: buildConfirmation(row, {
+          verb: "Closed",
+          mismatch,
+          signFlip,
+          unsupportedInstrument: row.computed_pnl === null,
+        }),
+        tradeToUpdate: { id: close.target.id, row },
+        pendingTrade: clearsPending,
+        memoryPatch: CLEAR_PARTIAL,
+      };
+    }
+  }
+
   if (looksLikeQuestion(trimmed)) {
     return { reply: JOURNAL_ONLY_REPLY, pendingTrade: clearsPending };
   }
 
-  let parsed = await parseWithAI(trimmed, {
-    memory: ctx.memory,
-    // Prefer the name the trader gave during onboarding over the WhatsApp
-    // profile name.
-    name: (typeof ctx.memory?.traderName === "string" ? (ctx.memory.traderName as string) : null) ?? ctx.name,
-    history: ctx.history,
-    partialTrade,
-    partialMissing,
-  });
+  // A bare price ("146" / "at 146") answering an ask-for-exit is completed
+  // deterministically — no parser round-trip, works even with the AI down.
+  const bareExit =
+    partialTrade && partialMissing?.some((m) => /exit/i.test(m))
+      ? trimmed.match(/^(?:at\s*)?₹?(\d+(?:\.\d+)?)[!. ]*$/)
+      : null;
+
+  let parsed = bareExit
+    ? { ...partialTrade!, exit: Number(bareExit[1]), is_trade: true }
+    : await parseWithAI(trimmed, {
+        memory: ctx.memory,
+        // Prefer the name the trader gave during onboarding over the WhatsApp
+        // profile name.
+        name: (typeof ctx.memory?.traderName === "string" ? (ctx.memory.traderName as string) : null) ?? ctx.name,
+        history: ctx.history,
+        partialTrade,
+        partialMissing,
+      });
   let parserNote = "";
   if (!parsed) {
     // Claude is unreachable (or no key). Fall back to the offline regex
@@ -1301,6 +1527,28 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
   }
 
   const missing = requiredMissing(parsed);
+  // Everything present except the exit → maybe an open position. Ask, don't
+  // assume: `yes` logs it open, an exit price logs it closed.
+  if (missing.length === 1 && missing[0].key === "exit") {
+    const hardErrors = hardRejectReasons(parsed);
+    if (hardErrors.length) {
+      return { reply: parserNote + buildHardRejectReply(hardErrors), pendingTrade: clearsPending };
+    }
+    const now = new Date().toISOString();
+    return {
+      reply: parserNote + buildOpenOfferReply(parsed),
+      pendingTrade: clearsPending,
+      memoryPatch: {
+        // Stored as BOTH the offer (for yes/no) and the partial (so a bare
+        // exit price completes it through the normal merge path).
+        openOffer: parsed,
+        openOfferAt: now,
+        partialTrade: parsed,
+        partialTradeMissing: ["exit price"],
+        partialTradeAt: now,
+      },
+    };
+  }
   if (missing.length) {
     // Remember the partial so the next message can complete it.
     return {
@@ -1357,9 +1605,13 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
 
 export function journalSummary(trades: LoggedTradeRow[]): JournalStats {
   const count = trades.length;
-  const netPnl = trades.reduce((s, t) => s + (t.final_pnl ?? 0), 0);
-  const wins = trades.filter((t) => (t.final_pnl ?? 0) > 0).length;
-  const winRate = count ? Math.round((wins / count) * 100) : 0;
+  // Open trades (no exit yet) have no P&L — they must not drag the win rate
+  // down as phantom losses, so the rate is computed over closed trades only.
+  const openCount = trades.filter((t) => t.exit === null && t.entry !== null).length;
+  const closed = trades.filter((t) => t.final_pnl !== null);
+  const netPnl = closed.reduce((s, t) => s + (t.final_pnl as number), 0);
+  const wins = closed.filter((t) => (t.final_pnl as number) > 0).length;
+  const winRate = closed.length ? Math.round((wins / closed.length) * 100) : 0;
 
   const bySetup = new Map<string, number>();
   for (const t of trades) {
@@ -1385,7 +1637,72 @@ export function journalSummary(trades: LoggedTradeRow[]): JournalStats {
   const adherentCount = trades.filter((t) => t.plan_adherent === true).length;
   const planAdherentPct = adherenceKnown ? Math.round((adherentCount / adherenceKnown) * 100) : null;
 
-  return { count, netPnl, winRate, bestSetup, worstSetup, planAdherentPct };
+  return { count, netPnl, winRate, bestSetup, worstSetup, planAdherentPct, openCount };
+}
+
+// ---------------------------------------------------------------------------
+// `journal` / `stats` command — the trader's scoreboard on demand, straight
+// in WhatsApp. Fully deterministic: no AI call, just their own rows.
+// ---------------------------------------------------------------------------
+
+export function isJournalCommand(text: string): boolean {
+  return /^\/?(?:journal|stats?|statistics|summary|scorecard|report|my (?:journal|stats|trades)|show (?:me )?(?:my )?(?:journal|stats|trades))[!?. ]*$/i.test(
+    text.trim()
+  );
+}
+
+const DASHBOARD_URL = process.env.SITE_URL || "https://better-trader1234v0.vercel.app";
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+// Monday-anchored IST week key, same convention as the website dashboard.
+function istWeekKeyOf(iso: string): string {
+  const d = new Date(new Date(iso).getTime() + IST_OFFSET_MS);
+  const day = d.getUTCDay();
+  const diff = day === 0 ? 6 : day - 1;
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - diff)).toISOString().slice(0, 10);
+}
+
+export function buildJournalReply(
+  name: string | null,
+  trades: Array<LoggedTradeRow & { created_at: string }>
+): string {
+  if (!trades.length) {
+    return (
+      "*Your journal* 📓 is empty so far.\n\n" +
+      "Text me a trade in plain language and it starts filling up — e.g. *bought 2 lots nifty 24500 CE at 118, sold at 146*."
+    );
+  }
+
+  const all = journalSummary(trades);
+  const thisWeekKey = istWeekKeyOf(new Date().toISOString());
+  const week = journalSummary(trades.filter((t) => istWeekKeyOf(t.created_at) === thisWeekKey));
+  const open = trades.filter((t) => t.exit === null && t.entry !== null);
+  const lastClosed = [...trades].reverse().find((t) => t.final_pnl !== null);
+
+  const pnlEmoji = (n: number) => (n >= 0 ? "🟢" : "🔴");
+  const lines = [`*Your journal* 📓${name ? ` — ${name}` : ""}`, ""];
+  lines.push(
+    `*All time:* ${all.count} trade${all.count === 1 ? "" : "s"} · ${pnlEmoji(all.netPnl)} ${fmtINR(all.netPnl)} · ${all.winRate}% win rate`
+  );
+  lines.push(
+    week.count
+      ? `*This week:* ${week.count} trade${week.count === 1 ? "" : "s"} · ${pnlEmoji(week.netPnl)} ${fmtINR(week.netPnl)}`
+      : "*This week:* nothing logged yet"
+  );
+  const extras: string[] = [];
+  if (all.planAdherentPct !== null) extras.push(`plan adherence ${all.planAdherentPct}%`);
+  if (all.bestSetup) extras.push(`best setup: ${all.bestSetup}`);
+  if (extras.length) lines.push(`*Discipline:* ${extras.join(" · ")}`);
+
+  if (open.length) {
+    lines.push("", `*Open position${open.length === 1 ? "" : "s"}:*`);
+    for (const t of open.slice(0, 5)) lines.push(`• ${tradeLabel(t)} @ ${t.entry}`);
+  }
+  if (lastClosed) {
+    lines.push("", `*Last closed:* ${tradeLabel(lastClosed)} (${fmtINR(lastClosed.final_pnl as number)})`);
+  }
+  lines.push("", `Full dashboard → ${DASHBOARD_URL}/dashboard`);
+  return lines.join("\n");
 }
 
 export async function preMarketNudge(): Promise<string> {

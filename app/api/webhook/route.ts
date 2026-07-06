@@ -3,13 +3,17 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { supabaseAdmin } from "@/lib/supabase";
 import {
   handleMessage,
+  isJournalCommand,
   HISTORY_LIMIT,
   type ChatTurn,
   type ConversationContext,
+  type EngineResult,
   type LastTradeRef,
   type LoggedTradeRow,
+  type OpenTradeRef,
   type PendingTradeState,
 } from "@/lib/engine";
+import { describeMedia } from "@/lib/media";
 import { sendWhatsAppMessage, sendAdminAlert } from "@/lib/whatsapp";
 import { verifyMetaSignature } from "@/lib/metaSignature";
 
@@ -25,6 +29,12 @@ interface MetaMessage {
   from: string;
   type: string;
   text?: { body: string };
+  // Media payloads — only the caption matters to us (media download needs a
+  // separate Graph call; screenshot/voice parsing is a later phase).
+  image?: { caption?: string };
+  video?: { caption?: string };
+  document?: { caption?: string; filename?: string };
+  audio?: { voice?: boolean };
   timestamp: string;
   id: string;
 }
@@ -108,7 +118,10 @@ export async function POST(req: NextRequest) {
         if (!messages || messages.length === 0) continue; // status callbacks etc — nothing to do
 
         for (const msg of messages) {
-          if (msg.type !== "text" || !msg.text?.body) continue; // only plain text is supported for now
+          // Reactions (👍 on a message) don't open a service window and don't
+          // deserve a lecture — skip them entirely. Empty text is ignorable.
+          if (msg.type === "reaction") continue;
+          if (msg.type === "text" && !msg.text?.body) continue;
           try {
             await processIncomingMessage(supabase, msg, value?.contacts?.[0]?.profile?.name ?? null);
           } catch (err) {
@@ -216,9 +229,40 @@ async function fetchLastTrade(
   return { id, signature: row.signature, row };
 }
 
+const TRADE_COLUMNS =
+  "id, instrument, strike, option_type, side, lots, entry, exit, stated_pnl, computed_pnl, final_pnl, setup, conviction, plan_adherent, notes, signature, validated_against_market";
+
+// Open positions (entry logged, exit still null) — "sold those at 146"
+// resolves against these, newest first.
+async function fetchOpenTrades(supabase: SupabaseClient, conversationId: string): Promise<OpenTradeRef[]> {
+  const { data } = await supabase
+    .from("trades")
+    .select(TRADE_COLUMNS)
+    .eq("conversation_id", conversationId)
+    .is("exit", null)
+    .not("entry", "is", null)
+    .order("created_at", { ascending: false })
+    .limit(5);
+  return ((data ?? []) as Array<{ id: string } & LoggedTradeRow>).map(({ id, ...row }) => ({ id, row }));
+}
+
+// The whole journal (ascending, timestamped) for the `journal` command.
+async function fetchJournalTrades(supabase: SupabaseClient, conversationId: string) {
+  const { data } = await supabase
+    .from("trades")
+    .select(`${TRADE_COLUMNS}, created_at`)
+    .eq("conversation_id", conversationId)
+    .order("created_at", { ascending: true })
+    .limit(500);
+  return (data ?? []) as Array<LoggedTradeRow & { created_at: string }>;
+}
+
 async function processIncomingMessage(supabase: SupabaseClient, msg: MetaMessage, name: string | null) {
   const phone = msg.from;
-  const body = msg.text!.body;
+  // Media message? A caption still gets parsed as a trade; without one the
+  // engine is skipped and a canned per-kind reply goes out (zero AI cost).
+  const media = describeMedia(msg.type, msg.image?.caption ?? msg.video?.caption ?? msg.document?.caption);
+  const body = msg.text?.body ?? media?.caption ?? "";
   const conversation = await findOrCreateConversation(supabase, phone, name);
 
   // Fetched BEFORE the new message is stored, so history is everything up to
@@ -228,7 +272,7 @@ async function processIncomingMessage(supabase: SupabaseClient, msg: MetaMessage
   const { error: insertErr } = await supabase.from("messages").insert({
     conversation_id: conversation.id,
     role: "user",
-    content: body,
+    content: media ? media.storedContent : body,
     whatsapp_msg_id: msg.id,
   });
   if (insertErr) {
@@ -268,16 +312,29 @@ async function processIncomingMessage(supabase: SupabaseClient, msg: MetaMessage
     return;
   }
 
-  const lastTrade = await fetchLastTrade(supabase, conversation.id);
-  const ctx: ConversationContext = {
-    memory: conversation.memory ?? {},
-    pendingTrade: conversation.pending_trade ?? null,
-    lastTrade,
-    name: conversation.name,
-    history,
-  };
-
-  const result = await handleMessage(body, ctx);
+  let result: EngineResult;
+  if (media && !media.caption) {
+    // Nothing to parse — reply honestly and keep the journal-of-record intact.
+    result = { reply: media.reply };
+  } else {
+    const [lastTrade, openTrades, recentTrades] = await Promise.all([
+      fetchLastTrade(supabase, conversation.id),
+      fetchOpenTrades(supabase, conversation.id),
+      // The full journal is only pulled for `journal`/`stats` commands.
+      isJournalCommand(body) ? fetchJournalTrades(supabase, conversation.id) : Promise.resolve(undefined),
+    ]);
+    const ctx: ConversationContext = {
+      memory: conversation.memory ?? {},
+      pendingTrade: conversation.pending_trade ?? null,
+      lastTrade,
+      name: conversation.name,
+      history,
+      openTrades,
+      recentTrades,
+    };
+    result = await handleMessage(body, ctx);
+    if (media?.captionPrefix) result.reply = media.captionPrefix + result.reply;
+  }
 
   if (result.tradeToLog) {
     await supabase.from("trades").insert({ conversation_id: conversation.id, ...result.tradeToLog });
