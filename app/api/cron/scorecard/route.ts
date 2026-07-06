@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase";
-import { generateCoachingLine, buildScorecardMessage, journalSummary, type LoggedTradeRow } from "@/lib/engine";
+import {
+  generateCoachingLine,
+  buildScorecardMessage,
+  journalSummary,
+  setClaudeUsageSink,
+  type LoggedTradeRow,
+} from "@/lib/engine";
+import { recordClaudeUsage } from "@/lib/usage";
 import {
   sendWhatsAppMessage,
   sendWhatsAppTemplate,
@@ -13,6 +20,11 @@ import { scheduleWeeklyReviewInvite } from "@/lib/calendar";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
+
+// Coaching-line calls count against the daily Claude budget too.
+setClaudeUsageSink((u) => {
+  void recordClaudeUsage(supabaseAdmin(), u);
+});
 
 // Sunday 6:00 PM IST — vercel.json: "30 12 * * 0" (UTC)
 export async function GET(req: NextRequest) {

@@ -96,3 +96,26 @@ export function describeMedia(type: string, caption?: string | null): MediaInfo 
     captionPrefix: cfg.captionPrefix,
   };
 }
+
+// Reverse of storedContent — the webhook's drain loop processes messages from
+// the DB (not from the in-flight Meta payload), so a stored "[📷 image] cap"
+// must round-trip back into the same MediaInfo the live path would have used.
+// Returns null for plain text content.
+const STORED_MEDIA_RE = new RegExp(
+  `^\\[\\S+ (${(Object.keys(KIND_CONFIG) as MediaKind[]).join("|")})\\]( ([\\s\\S]*))?$`
+);
+
+export function mediaInfoFromStored(content: string): MediaInfo | null {
+  const m = content.match(STORED_MEDIA_RE);
+  if (!m) return null;
+  const kind = m[1] as MediaKind;
+  const cfg = KIND_CONFIG[kind];
+  const caption = m[3]?.trim() || null;
+  return {
+    kind,
+    caption,
+    storedContent: content,
+    reply: cfg.reply,
+    captionPrefix: cfg.captionPrefix,
+  };
+}

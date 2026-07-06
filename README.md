@@ -51,12 +51,16 @@ Fill in `.env.local`:
 | `SUPABASE_SERVICE_ROLE_KEY` | Supabase project → Settings → API (server-only — never expose to the browser) |
 | `OPENROUTER_API_KEY` | https://openrouter.ai — keys page |
 | `CRON_SECRET` | any random string, e.g. `openssl rand -hex 32` |
+| `CLAUDE_DAILY_BUDGET_USD` | optional, default `1` — Claude spend per IST day; `ALERT_PHONE` gets a WhatsApp ping at 50% and 100% |
+| `CLAUDE_INPUT_USD_PER_MTOK`, `CLAUDE_OUTPUT_USD_PER_MTOK` | optional, default `1` / `5` (claude-haiku-4-5 pricing) — override if `ANTHROPIC_MODEL` changes |
 
 ## 2. Database
 
 No Supabase MCP server was configured in this environment, so the schema wasn't applied automatically.
-Run `supabase/migrations/0001_init.sql` against your project — either paste it into the Supabase SQL
-editor, or with the CLI:
+Run the files in `supabase/migrations/` **in order** (`0001_init.sql`, `0002_drop_anon_read.sql`,
+`0003_phase2_reliability.sql` — the last one adds the message-processing ledger, the per-conversation
+lease, and the Claude usage ledger; without it the webhook logs loud errors and falls back to
+unserialized processing). Either paste them into the Supabase SQL editor, or with the CLI:
 
 ```bash
 supabase link --project-ref <your-project-ref>

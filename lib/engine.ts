@@ -113,11 +113,17 @@ export interface ConversationContext {
   // Full journal (ascending, with timestamps) — supplied only when the
   // message is a `journal`/`stats` command, so normal messages stay cheap.
   recentTrades?: Array<LoggedTradeRow & { created_at: string }>;
+  // Last ~10 logged trades (newest first) — corrections and targeted undo
+  // ("the 24500 CE exit was 250", "undo the banknifty trade") resolve
+  // against these, not just the very last row.
+  editableTrades?: Array<{ id: string; row: LoggedTradeRow }>;
 }
 
 export interface EngineResult {
   reply: string;
   tradeToLog?: LoggedTradeRow;
+  // Multi-trade messages ("bought X … also shorted Y") log several rows.
+  tradesToLog?: LoggedTradeRow[];
   // Correction flow: replace the stored row with this one / delete it.
   tradeToUpdate?: { id: string; row: LoggedTradeRow };
   tradeToDelete?: { id: string };
@@ -232,6 +238,29 @@ function anthropicClient(): Anthropic {
   return new Anthropic({ apiKey: ANTHROPIC_API_KEY, maxRetries: 2, timeout: 10_000 });
 }
 
+// Credit monitoring — every Anthropic response reports its token usage to
+// this sink. The webhook/cron routes wire it to the claude_usage ledger
+// (lib/usage.ts); the engine itself stays Supabase-free so the offline test
+// suite needs no mocks. A sink failure must never break a trader's message.
+export interface ClaudeCallUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+let claudeUsageSink: ((u: ClaudeCallUsage) => void) | null = null;
+export function setClaudeUsageSink(sink: ((u: ClaudeCallUsage) => void) | null): void {
+  claudeUsageSink = sink;
+}
+function reportClaudeUsage(msg: Anthropic.Message): void {
+  try {
+    claudeUsageSink?.({
+      inputTokens: msg.usage?.input_tokens ?? 0,
+      outputTokens: msg.usage?.output_tokens ?? 0,
+    });
+  } catch (err) {
+    console.error("engine: usage sink failed (ignored)", err);
+  }
+}
+
 function anthropicText(msg: Anthropic.Message): string {
   return msg.content
     .filter((block): block is Anthropic.TextBlock => block.type === "text")
@@ -263,6 +292,7 @@ Rules:
 - If the message is a market question, a request for tips/predictions/price targets, or general chit-chat that does not describe a trade the trader took, set "is_trade": false and every other field null.
 - An INCOMPLETE trade description is still a trade: "bought banknifty" -> {"instrument": "BANKNIFTY", "side": "buy", "is_trade": true} with every unknown field null. "is_trade" is false only when NO trade action is being described.
 - "entry" is ALWAYS the price the position was OPENED at and "exit" the price it was CLOSED at, even for shorts ("sold at 210, covered at 150" -> entry: 210, exit: 150, side: "sell").
+- If the message describes MULTIPLE distinct trades, return a JSON ARRAY of these objects — one per trade, in the order mentioned, at most 5. A single trade stays a single object, not an array.
 - Never invent numbers that are not stated or clearly implied by the message.
 - Output raw JSON only, nothing else.`;
 
@@ -305,18 +335,33 @@ function normalizeTradeRecord(obj: Record<string, unknown>): TradeRecord {
   };
 }
 
-function extractTradeJson(raw: string): TradeRecord | null {
+// A message can carry several trades ("bought X … also shorted Y") — Claude
+// returns an array then. Cap defends against a runaway parse.
+const MAX_TRADES_PER_MESSAGE = 5;
+
+export function extractTradeRecords(raw: string): TradeRecord[] | null {
   let cleaned = raw.trim();
   cleaned = cleaned.replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+  const normalize = (v: unknown): TradeRecord[] | null => {
+    if (Array.isArray(v)) {
+      const recs = v
+        .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+        .slice(0, MAX_TRADES_PER_MESSAGE)
+        .map(normalizeTradeRecord);
+      return recs.length ? recs : null;
+    }
+    if (v && typeof v === "object") return [normalizeTradeRecord(v as Record<string, unknown>)];
+    return null;
+  };
   try {
-    return normalizeTradeRecord(JSON.parse(cleaned));
+    return normalize(JSON.parse(cleaned));
   } catch {
     // fall through to substring extraction
   }
-  const match = cleaned.match(/\{[\s\S]*\}/);
+  const match = cleaned.match(/\[[\s\S]*\]|\{[\s\S]*\}/);
   if (match) {
     try {
-      return normalizeTradeRecord(JSON.parse(match[0]));
+      return normalize(JSON.parse(match[0]));
     } catch {
       return null;
     }
@@ -336,22 +381,31 @@ export interface ParseContext {
   partialMissing?: string[] | null;
 }
 
-// Keys the engine itself stores inside conversation.memory — stripped from
-// the "trader context" JSON so the prompt doesn't see them twice. (Profile
-// keys like traderName / usualInstruments stay IN — they're the context.)
-const ENGINE_MEMORY_KEYS = [
+// Keys stripped from the "trader context" JSON before it reaches ANY AI
+// prompt: the engine's own transient state (the prompt gets partial trades
+// separately), and — critically — the website's `account` blob, which holds
+// the scrypt password hash, plan and billing details. Nothing in this list
+// may ever leave our infrastructure. (Profile keys like traderName /
+// usualInstruments stay IN — they're the context.)
+const PROMPT_STRIPPED_MEMORY_KEYS = [
   "partialTrade", "partialTradeMissing", "partialTradeAt",
+  "openOffer", "openOfferAt",
   "onboarded", "onboardingStep", "onboardingNameAttempts",
-  "undeliveredReply",
+  "undeliveredReply", "account",
 ];
+
+export function promptSafeMemory(memory: Record<string, unknown>): Record<string, unknown> {
+  const mem = { ...memory };
+  for (const k of PROMPT_STRIPPED_MEMORY_KEYS) delete mem[k];
+  return mem;
+}
 
 function parseSystemPrompt(ctx: ParseContext): string {
   const sections: string[] = [PARSE_SYSTEM_PROMPT];
 
   if (ctx.name) sections.push(`Trader's name: ${ctx.name}`);
 
-  const mem = { ...ctx.memory };
-  for (const k of ENGINE_MEMORY_KEYS) delete mem[k];
+  const mem = promptSafeMemory(ctx.memory);
   if (Object.keys(mem).length) {
     sections.push(`Trader context (for disambiguation only): ${JSON.stringify(mem)}`);
   }
@@ -378,7 +432,7 @@ function parseSystemPrompt(ctx: ParseContext): string {
   return sections.join("\n\n");
 }
 
-async function parseWithClaude(text: string, ctx: ParseContext): Promise<TradeRecord | null> {
+async function parseWithClaude(text: string, ctx: ParseContext): Promise<TradeRecord[] | null> {
   const msg = await anthropicClient().messages.create({
     model: ANTHROPIC_MODEL,
     max_tokens: 1000,
@@ -386,18 +440,20 @@ async function parseWithClaude(text: string, ctx: ParseContext): Promise<TradeRe
     system: parseSystemPrompt(ctx),
     messages: [{ role: "user", content: text }],
   });
+  reportClaudeUsage(msg);
   const raw = anthropicText(msg);
   if (!raw) return null;
-  return extractTradeJson(raw);
+  return extractTradeRecords(raw);
 }
 
 // Claude is the parser. A null return (no key, API failure after the SDK's
 // retries, or an unparseable reply) sends handleMessage to the offline
 // localParse fallback — the only case where a trade isn't parsed by Claude.
+// One element per trade in the message; almost always length 1.
 export async function parseWithAI(
   text: string,
   ctx: ParseContext = { memory: {} }
-): Promise<TradeRecord | null> {
+): Promise<TradeRecord[] | null> {
   if (!ANTHROPIC_API_KEY) return null;
   try {
     return await parseWithClaude(text, ctx);
@@ -1192,12 +1248,81 @@ export function extractCorrections(
   return { updated, changed };
 }
 
+// Which recent trade is a correction/undo aimed at? Instrument and strike
+// mentions narrow the pool (option-type words don't — "it was a PE" is a
+// CHANGE, not a reference); with no effective qualifier the most recent
+// trade wins, preserving the original "fix your last trade" behavior.
+export interface EditTargetResolution {
+  ref: { id: string; row: LoggedTradeRow } | null; // null + candidates>1 = ask which
+  candidates: Array<{ id: string; row: LoggedTradeRow }>;
+  narrowed: boolean; // did the message actually name a specific trade?
+}
+
+export function resolveEditTarget(
+  text: string,
+  pool: Array<{ id: string; row: LoggedTradeRow }>
+): EditTargetResolution {
+  if (!pool.length) return { ref: null, candidates: [], narrowed: false };
+  const lp = localParse(text);
+  // A strike only counts as a REFERENCE when written the way traders name a
+  // contract — number followed by its type ("24500 ce"). A bare number after
+  // a field keyword ("entry was 51000 not 51200") is a corrected VALUE and
+  // must not redirect the edit to some older trade that happens to match.
+  const strikeRef = text.match(/\b(\d{4,6})\s*(?:ce|pe|calls?|puts?|fut)\b/i);
+  const strikeQualifier = strikeRef ? Number(strikeRef[1]) : null;
+  let candidates = pool;
+  let narrowed = false;
+  // Narrow only when the filter matches something — a mention that matches
+  // nothing must not eat the default-to-last-trade path.
+  if (lp.instrument) {
+    const f = candidates.filter((c) => c.row.instrument === lp.instrument);
+    if (f.length) {
+      candidates = f;
+      narrowed = true;
+    }
+  }
+  if (strikeQualifier !== null) {
+    const f = candidates.filter((c) => num(c.row.strike) === strikeQualifier);
+    if (f.length) {
+      candidates = f;
+      narrowed = true;
+    }
+  }
+  if (!narrowed) return { ref: pool[0], candidates: [pool[0]], narrowed: false };
+  if (candidates.length === 1) return { ref: candidates[0], candidates, narrowed: true };
+  return { ref: null, candidates: candidates.slice(0, 5), narrowed: true };
+}
+
+function buildWhichTradeToEditReply(
+  candidates: Array<{ id: string; row: LoggedTradeRow }>,
+  action: string
+): string {
+  const lines = [`That matches more than one recent trade — which one should I ${action}?`];
+  candidates.forEach((c, i) => lines.push(`${i + 1}. ${tradeLabel(c.row)}`));
+  lines.push("", "Name it more precisely (e.g. *the 24500 CE*) and I'll get the right one.");
+  return lines.join("\n");
+}
+
+// "undo the banknifty trade" / "delete the 24500 ce" — an undo aimed at a
+// specific recent trade rather than the last one. Only fires when the
+// remainder actually names a contract; "delete my account" falls through.
+const TARGETED_UNDO_RE =
+  /^(?:undo|delete|remove|scratch)\b(?:\s+(?:the|that|my))?\s+(.{2,60}?)(?:\s+(?:trade|one|entry|row))?[!. ]*$/i;
+
 // ---------------------------------------------------------------------------
 // Orchestrator
 // ---------------------------------------------------------------------------
 
 function isConfirmWord(text: string): boolean {
   return CONFIRM_WORDS.has(text.trim().toLowerCase());
+}
+
+// The trades a correction/undo may edit: the recent window when the caller
+// supplies it, else just the last trade (older callers / tests).
+function editPool(ctx: ConversationContext): Array<{ id: string; row: LoggedTradeRow }> {
+  if (ctx.editableTrades?.length) return ctx.editableTrades;
+  if (ctx.lastTrade?.id && ctx.lastTrade.row) return [{ id: ctx.lastTrade.id, row: ctx.lastTrade.row }];
+  return [];
 }
 
 // An incomplete trade is remembered in conversation.memory so the next
@@ -1370,6 +1495,27 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
     return { reply: "Your journal is empty — nothing to delete." };
   }
 
+  // Targeted undo — "undo the banknifty trade", "delete the 24500 ce". Only
+  // fires on an unambiguous match against a recent trade; a fuzzy guess must
+  // never delete money data, and "delete my account" names no contract so it
+  // falls through to the normal flow.
+  const targetedUndo = trimmed.match(TARGETED_UNDO_RE);
+  if (targetedUndo && !localParse(trimmed).is_trade) {
+    const resolution = resolveEditTarget(targetedUndo[1], editPool(ctx));
+    if (resolution.narrowed) {
+      if (!resolution.ref) {
+        return { reply: buildWhichTradeToEditReply(resolution.candidates, "delete") };
+      }
+      const pnl = num(resolution.ref.row.final_pnl);
+      return {
+        reply:
+          `🗑️ Deleted from your journal:\n${tradeLabel(resolution.ref.row)}${pnl !== null ? ` (P&L ${fmtINR(pnl)})` : ""}\n\n` +
+          "Resend it anytime if that was a mistake.",
+        tradeToDelete: { id: resolution.ref.id },
+      };
+    }
+  }
+
   // "thanks" / "ok" / 👍 — a warm one-liner, never the journal-only lecture.
   if (isAcknowledgment(trimmed)) {
     return { reply: ackReply(trimmed, !!ctx.pendingTrade) };
@@ -1414,8 +1560,15 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
         memoryPatch: CLEAR_PARTIAL,
       };
     }
-    if (ctx.lastTrade?.id && ctx.lastTrade.row) {
-      const base = rowToTradeRecord(ctx.lastTrade.row);
+    const pool = editPool(ctx);
+    if (pool.length) {
+      // The correction may name a specific recent trade ("the 24500 CE exit
+      // was 250") — resolve it; with no qualifier the last trade is edited.
+      const resolution = resolveEditTarget(trimmed, pool);
+      if (!resolution.ref) {
+        return { reply: buildWhichTradeToEditReply(resolution.candidates, "correct") };
+      }
+      const base = rowToTradeRecord(resolution.ref.row);
       const { updated, changed } = extractCorrections(trimmed, base);
       if (!changed.length) return { reply: CORRECTION_HELP_REPLY };
       // Plausibility holds are intentionally skipped on explicit edits — the
@@ -1431,7 +1584,7 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
           signFlip,
           unsupportedInstrument: row.computed_pnl === null,
         }),
-        tradeToUpdate: { id: ctx.lastTrade.id, row },
+        tradeToUpdate: { id: resolution.ref.id, row },
       };
     }
     return { reply: "Nothing logged yet to correct 🙂 Send the full trade and I'll journal it." };
@@ -1484,8 +1637,8 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
       ? trimmed.match(/^(?:at\s*)?₹?(\d+(?:\.\d+)?)[!. ]*$/)
       : null;
 
-  let parsed = bareExit
-    ? { ...partialTrade!, exit: Number(bareExit[1]), is_trade: true }
+  const parsedList: TradeRecord[] | null = bareExit
+    ? [{ ...partialTrade!, exit: Number(bareExit[1]), is_trade: true }]
     : await parseWithAI(trimmed, {
         memory: ctx.memory,
         // Prefer the name the trader gave during onboarding over the WhatsApp
@@ -1496,7 +1649,8 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
         partialMissing,
       });
   let parserNote = "";
-  if (!parsed) {
+  let parsed: TradeRecord;
+  if (!parsedList || parsedList.length === 0) {
     // Claude is unreachable (or no key). Fall back to the offline regex
     // parser, but only trust it when it actually sees a trade (or supplies
     // fields for a remembered partial one) — otherwise keep the honest
@@ -1510,6 +1664,17 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
     console.warn("handleMessage: Claude unavailable, used local fallback parser");
     parserNote = "⚠️ Smart parser was unreachable — parsed with the basic fallback, double-check the numbers.\n\n";
     parsed = fallback;
+  } else if (parsedList.length > 1) {
+    // Claude split the message into several trades ("bought X … also
+    // shorted Y"). Two or more real trades take the batch path; the
+    // localParse fallback is single-trade only, so this is Claude-only.
+    const tradeRecs = parsedList.filter((r) => r.is_trade);
+    if (tradeRecs.length > 1) {
+      return handleMultiTrade(tradeRecs, ctx, clearsPending);
+    }
+    parsed = tradeRecs[0] ?? parsedList[0];
+  } else {
+    parsed = parsedList[0];
   }
 
   // Complete the remembered partial trade with whatever this message adds —
@@ -1595,6 +1760,117 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
     }),
     tradeToLog: row,
     pendingTrade: clearsPending,
+    memoryPatch: CLEAR_PARTIAL,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Multi-trade messages — each trade is validated on its own; clean ones log,
+// problematic ones are listed out loud (never silently dropped). At most one
+// hold-worthy trade can wait on `confirm` (pending_trade holds a single
+// trade); further problematic ones are asked to be resent individually.
+// ---------------------------------------------------------------------------
+
+// Exported for the offline test suite — production callers reach it only
+// through handleMessage (Claude returning 2+ records).
+export async function handleMultiTrade(
+  records: TradeRecord[],
+  ctx: ConversationContext,
+  clearsPending: null | undefined
+): Promise<EngineResult> {
+  const logged: LoggedTradeRow[] = [];
+  const loggedLines: string[] = [];
+  const issues: string[] = [];
+  let heldTrade: PendingTradeState | null = null;
+  // Duplicate guard covers the batch itself AND the previously-logged trade.
+  const seenSigs = new Set<string>(ctx.lastTrade?.signature ? [ctx.lastTrade.signature] : []);
+
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    const label = `Trade ${i + 1}`;
+    const missing = requiredMissing(rec);
+
+    // Entry-without-exit inside a batch is logged OPEN outright — the
+    // interactive "is this open?" question doesn't scale to a batch, and the
+    // trader can close it later ("sold those at …") like any open position.
+    if (missing.length === 1 && missing[0].key === "exit") {
+      const hard = hardRejectReasons(rec);
+      if (hard.length) {
+        issues.push(`${label}: ${hard.join("; ")}`);
+        continue;
+      }
+      const row = finalizeOpenTrade(rec);
+      logged.push(row);
+      loggedLines.push(`${loggedLines.length + 1}. 📖 OPEN — ${tradeLabel(row)} @ ${row.entry}`);
+      continue;
+    }
+    if (missing.length) {
+      issues.push(`${label}: missing ${missing.map((m) => m.label).join(", ")} — resend it on its own`);
+      continue;
+    }
+
+    const { hardErrors, holdReasons } = await validateTrade(rec);
+    if (hardErrors.length) {
+      issues.push(`${label}: ${hardErrors.join("; ")}`);
+      continue;
+    }
+
+    const sig = tradeSignature(rec);
+    const allHold = [...holdReasons];
+    if (rec.entry !== null && rec.entry === rec.exit) {
+      allHold.push("entry and exit are the same — scratched trade (₹0 P&L)?");
+    }
+    if (seenSigs.has(sig)) allHold.push("🔁 identical to another trade just logged");
+    if (allHold.length) {
+      const desc = tradeLabel(finalizeTrade(rec));
+      if (!heldTrade) {
+        heldTrade = { trade: rec, reasons: allHold };
+        issues.push(`${label} (${desc}): ${allHold.join("; ")} — reply *confirm* to log it anyway`);
+      } else {
+        issues.push(`${label} (${desc}): ${allHold.join("; ")} — resend it on its own to log it`);
+      }
+      continue;
+    }
+
+    seenSigs.add(sig);
+    const row = finalizeTrade(rec);
+    const { mismatch, signFlip } = pnlMismatch(rec, row.computed_pnl);
+    logged.push(row);
+    const pnl = row.final_pnl;
+    let line = `${loggedLines.length + 1}. ${pnl !== null ? `${pnl >= 0 ? "🟢" : "🔴"} ` : ""}${tradeLabel(row)}${
+      pnl !== null ? ` · ${fmtINR(pnl)}` : " · P&L — (no lot size on record)"
+    }`;
+    if (signFlip) line += " ⚠️ stated vs computed P&L point opposite directions (logged your figure)";
+    else if (mismatch) line += ` ⚠️ stated ${fmtINR(row.stated_pnl as number)} ≠ computed ${fmtINR(row.computed_pnl as number)} (logged your figure)`;
+    loggedLines.push(line);
+  }
+
+  if (!logged.length && !issues.length) {
+    return { reply: JOURNAL_ONLY_REPLY, pendingTrade: clearsPending };
+  }
+
+  const lines: string[] = [];
+  if (logged.length) {
+    lines.push(`*Logged ${logged.length} trade${logged.length === 1 ? "" : "s"}:*`);
+    lines.push(...loggedLines);
+    const closed = logged.filter((r) => r.final_pnl !== null);
+    if (closed.length > 1) {
+      const total = closed.reduce((s, r) => s + (r.final_pnl as number), 0);
+      lines.push(`*Net:* ${total >= 0 ? "🟢" : "🔴"} ${fmtINR(total)}`);
+    }
+  }
+  if (issues.length) {
+    if (lines.length) lines.push("");
+    lines.push("*Not logged:*");
+    lines.push(...issues.map((s) => `• ${s}`));
+  }
+
+  return {
+    reply: lines.join("\n"),
+    tradesToLog: logged.length ? logged : undefined,
+    // A held trade replaces any stale pending one; otherwise stale pendings
+    // are cleared exactly like the single-trade path does.
+    pendingTrade: heldTrade ?? clearsPending,
     memoryPatch: CLEAR_PARTIAL,
   };
 }
@@ -1738,23 +2014,55 @@ const DEFAULT_COACHING_LINE = "Consistent journaling is the edge — keep loggin
 const COACH_SYSTEM_PROMPT =
   "You are a trading journal coach. Given a trader's weekly stats and history, write ONE short, specific, honest coaching line (max 30 words) about their own behavior/discipline. Never give market predictions or buy/sell advice.";
 
+// The scorecard's coaching line is the ONLY AI-authored text a trader ever
+// receives — keep it on a short leash: first line only, capped length, and
+// anything advice-shaped (buy/sell calls, targets, predictions) is replaced
+// by the deterministic default. The prompt already forbids advice; this is
+// the in-code backstop so positioning never depends on the model behaving.
+const COACH_FORBIDDEN_RE =
+  /\b(?:buy|sell|short|long|accumulate|add)\s+(?:the\s+)?(?:nifty|banknifty|finnifty|sensex|calls?|puts?|futures?|\d{4,6})\b|\btargets? (?:of|at|is)\b|\bstop ?loss at\b|\bwill (?:rise|fall|rally|crash|go (?:up|down))\b|\bprediction\b/i;
+
+export function sanitizeCoachingLine(raw: string): string | null {
+  let line = raw.trim().split("\n")[0].trim().replace(/^["'“”]+|["'“”]+$/g, "").trim();
+  if (!line) return null;
+  if (line.length > 240) line = line.slice(0, 237) + "…";
+  if (COACH_FORBIDDEN_RE.test(line)) {
+    console.warn("generateCoachingLine: line looked like market advice — using the default instead:", line);
+    return null;
+  }
+  return line;
+}
+
 export async function generateCoachingLine(
   memory: Record<string, unknown>,
   trades: LoggedTradeRow[]
 ): Promise<string> {
   const summary = journalSummary(trades);
-  const userContent = JSON.stringify({ memory, weekSummary: summary, trades });
+  // Strip secrets (memory.account!) and engine state; send only the trade
+  // fields the coach needs, capped so the prompt can't grow unbounded.
+  const safeTrades = trades.slice(-100).map((t) => ({
+    instrument: t.instrument, strike: t.strike, option_type: t.option_type,
+    side: t.side, lots: t.lots, entry: t.entry, exit: t.exit,
+    final_pnl: t.final_pnl, setup: t.setup, conviction: t.conviction,
+    plan_adherent: t.plan_adherent,
+  }));
+  const userContent = JSON.stringify({
+    traderContext: promptSafeMemory(memory),
+    weekSummary: summary,
+    trades: safeTrades,
+  });
 
   if (ANTHROPIC_API_KEY) {
     try {
       const msg = await anthropicClient().messages.create({
         model: ANTHROPIC_MODEL,
-        max_tokens: 1000,
+        max_tokens: 200, // a 30-word line — no reason to allow more output spend
         temperature: 0.4,
         system: COACH_SYSTEM_PROMPT,
         messages: [{ role: "user", content: userContent }],
       });
-      const line = anthropicText(msg).trim();
+      reportClaudeUsage(msg);
+      const line = sanitizeCoachingLine(anthropicText(msg));
       if (line) return line;
     } catch (err) {
       console.error("generateCoachingLine: Anthropic call failed", err);
