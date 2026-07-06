@@ -6,9 +6,11 @@ import {
   HISTORY_LIMIT,
   type ChatTurn,
   type ConversationContext,
+  type LastTradeRef,
+  type LoggedTradeRow,
   type PendingTradeState,
 } from "@/lib/engine";
-import { sendWhatsAppMessage } from "@/lib/whatsapp";
+import { sendWhatsAppMessage, sendAdminAlert } from "@/lib/whatsapp";
 import { verifyMetaSignature } from "@/lib/metaSignature";
 
 export const dynamic = "force-dynamic";
@@ -194,18 +196,24 @@ async function userMessagesSince(
   return count ?? 0;
 }
 
-async function fetchLastTradeSignature(
+// Full row, not just the signature: corrections ("exit was 250 not 150") and
+// `undo` need the id and fields of the last logged trade to edit/delete it.
+async function fetchLastTrade(
   supabase: SupabaseClient,
   conversationId: string
-): Promise<{ signature: string } | null> {
+): Promise<LastTradeRef | null> {
   const { data } = await supabase
     .from("trades")
-    .select("signature")
+    .select(
+      "id, instrument, strike, option_type, side, lots, entry, exit, stated_pnl, computed_pnl, final_pnl, setup, conviction, plan_adherent, notes, signature, validated_against_market"
+    )
     .eq("conversation_id", conversationId)
     .order("created_at", { ascending: false })
     .limit(1)
     .maybeSingle();
-  return data ? { signature: data.signature as string } : null;
+  if (!data) return null;
+  const { id, ...row } = data as { id: string } & LoggedTradeRow;
+  return { id, signature: row.signature, row };
 }
 
 async function processIncomingMessage(supabase: SupabaseClient, msg: MetaMessage, name: string | null) {
@@ -260,7 +268,7 @@ async function processIncomingMessage(supabase: SupabaseClient, msg: MetaMessage
     return;
   }
 
-  const lastTrade = await fetchLastTradeSignature(supabase, conversation.id);
+  const lastTrade = await fetchLastTrade(supabase, conversation.id);
   const ctx: ConversationContext = {
     memory: conversation.memory ?? {},
     pendingTrade: conversation.pending_trade ?? null,
@@ -274,19 +282,63 @@ async function processIncomingMessage(supabase: SupabaseClient, msg: MetaMessage
   if (result.tradeToLog) {
     await supabase.from("trades").insert({ conversation_id: conversation.id, ...result.tradeToLog });
   }
+  if (result.tradeToUpdate) {
+    await supabase.from("trades").update(result.tradeToUpdate.row).eq("id", result.tradeToUpdate.id);
+  }
+  if (result.tradeToDelete) {
+    await supabase.from("trades").delete().eq("id", result.tradeToDelete.id);
+  }
+
+  // If the previous reply never reached them (see below), prepend it now —
+  // their new inbound message proves the 24h window is open again.
+  const memoryBefore = (conversation.memory ?? {}) as Record<string, unknown>;
+  const undelivered = memoryBefore.undeliveredReply as { content?: string } | null | undefined;
+  let replyText = result.reply;
+  if (undelivered?.content) {
+    replyText =
+      `📬 *Catching you up — this reply couldn't be delivered earlier:*\n${undelivered.content}\n\n———\n\n${result.reply}`.slice(
+        0,
+        3900
+      );
+  }
+
+  const memoryAfter: Record<string, unknown> = { ...memoryBefore, ...(result.memoryPatch ?? {}) };
+  if (undelivered) memoryAfter.undeliveredReply = null;
 
   const patch: Record<string, unknown> = {};
   if (result.pendingTrade !== undefined) patch.pending_trade = result.pendingTrade;
-  if (result.memoryPatch) patch.memory = { ...(conversation.memory ?? {}), ...result.memoryPatch };
+  if (result.memoryPatch || undelivered) patch.memory = memoryAfter;
   if (Object.keys(patch).length) {
     await supabase.from("conversations").update(patch).eq("id", conversation.id);
   }
 
-  const send = await sendWhatsAppMessage(phone, result.reply);
+  const send = await sendWhatsAppMessage(phone, replyText);
   await supabase.from("messages").insert({
     conversation_id: conversation.id,
     role: "assistant",
-    content: result.reply,
+    content: replyText,
     whatsapp_msg_id: send.messageId ?? null,
   });
+
+  if (!send.ok) {
+    // The user's message WAS processed (journal already updated) but the
+    // reply didn't go out even after retries. Never silent: log it, remember
+    // it for replay on their next message, and page the founder.
+    console.error(
+      `webhook: DELIVERY FAILED to ${phone} after ${send.attempts ?? "?"} attempt(s) — reply stored, will replay on their next message`,
+      JSON.stringify(send.error)?.slice(0, 500)
+    );
+    await supabase
+      .from("conversations")
+      .update({
+        memory: {
+          ...memoryAfter,
+          undeliveredReply: { content: replyText.slice(0, 3000), at: new Date().toISOString() },
+        },
+      })
+      .eq("id", conversation.id);
+    await sendAdminAlert(
+      `⚠️ Better Trader: couldn't deliver a reply to ${phone} after retries. Their message WAS processed; the reply auto-resends when they text next.`
+    );
+  }
 }

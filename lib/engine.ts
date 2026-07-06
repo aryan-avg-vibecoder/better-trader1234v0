@@ -84,10 +84,18 @@ export interface ChatTurn {
   content: string;
 }
 
+// The most recent logged trade — signature powers the duplicate guard, and
+// id+row let corrections ("exit was 250 not 150") and *undo* edit or delete it.
+export interface LastTradeRef {
+  signature: string;
+  id?: string;
+  row?: LoggedTradeRow | null;
+}
+
 export interface ConversationContext {
   memory: Record<string, unknown>;
   pendingTrade: PendingTradeState | null;
-  lastTrade: { signature: string } | null;
+  lastTrade: LastTradeRef | null;
   // Trader's WhatsApp profile name, when known.
   name?: string | null;
   // Last N messages (oldest first) — gives the parser conversational memory
@@ -98,6 +106,9 @@ export interface ConversationContext {
 export interface EngineResult {
   reply: string;
   tradeToLog?: LoggedTradeRow;
+  // Correction flow: replace the stored row with this one / delete it.
+  tradeToUpdate?: { id: string; row: LoggedTradeRow };
+  tradeToDelete?: { id: string };
   // undefined = leave pending_trade untouched, null = clear it, object = set/replace it
   pendingTrade?: PendingTradeState | null;
   memoryPatch?: Record<string, unknown>;
@@ -316,7 +327,8 @@ export interface ParseContext {
 // keys like traderName / usualInstruments stay IN — they're the context.)
 const ENGINE_MEMORY_KEYS = [
   "partialTrade", "partialTradeMissing", "partialTradeAt",
-  "onboarded", "onboardingStep",
+  "onboarded", "onboardingStep", "onboardingNameAttempts",
+  "undeliveredReply",
 ];
 
 function parseSystemPrompt(ctx: ParseContext): string {
@@ -689,13 +701,15 @@ export function buildConfirmation(
     mismatch?: boolean;
     signFlip?: boolean;
     unsupportedInstrument?: boolean;
+    // Heading verb — "Logged" by default, e.g. "Updated (exit)" for corrections.
+    verb?: string;
   } = {}
 ): string {
   const lines: string[] = [];
   const optPart = row.option_type ? ` ${row.option_type}` : "";
   const strikePart = row.strike ? ` ${row.strike}` : "";
   lines.push(
-    `*Logged:* ${row.side?.toUpperCase() ?? ""} ${row.lots ?? ""} lot(s) ${row.instrument}${strikePart}${optPart} @ ${row.entry} → ${row.exit}`
+    `*${opts.verb ?? "Logged"}:* ${row.side?.toUpperCase() ?? ""} ${row.lots ?? ""} lot(s) ${row.instrument}${strikePart}${optPart} @ ${row.entry} → ${row.exit}`
   );
 
   if (row.final_pnl !== null) {
@@ -752,13 +766,18 @@ function extractInstruments(text: string): string[] {
   return found;
 }
 
-function cleanName(text: string): string {
-  const cleaned = text
+// Greeting/intro words stripped, letters only — what's left should be a name.
+function nameCandidateOf(text: string): string {
+  return text
     .replace(/^(hi|hey|hello|yo|namaste)[,!. ]*/i, "")
-    .replace(/\b(i am|i'?m|my name is|this is|call me|it'?s)\b/gi, " ")
+    .replace(/\b(i am|i'?m|my name is|this is|call me|it'?s|myself)\b/gi, " ")
     .replace(/[^\p{L} .'-]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function cleanName(text: string): string {
+  const cleaned = nameCandidateOf(text);
   if (!cleaned) return "trader";
   return cleaned
     .split(" ")
@@ -766,6 +785,26 @@ function cleanName(text: string): string {
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
     .join(" ")
     .slice(0, 40);
+}
+
+// Words that mean the "name" answer wasn't a name — questions, commands,
+// trade talk. Checked AFTER intro-stripping so "call me Rohan" still passes.
+const NAME_STOPWORDS_RE = new RegExp(
+  "\\b(?:what|whats|who|whom|whose|why|how|when|where|which|can|could|do|does|did|" +
+    "will|would|should|shall|is|are|am|the|help|explain|tell|show|kya|kaun|kaise|kab|kahan|" +
+    "tip|tips|trade|trades|trading|buy|sell|bought|sold|lot|lots|nifty|banknifty|finnifty|sensex|" +
+    "option|options|future|futures|call|put|price|market|you|your|u|ur|bot|journal|" +
+    "ok|okay|yes|no|thanks|thank|undo|delete|cancel|confirm|start|stop|test|testing|nothing|none|idk|dunno)\\b",
+  "i"
+);
+
+export function looksLikeName(text: string): boolean {
+  const raw = text.trim();
+  if (!raw || raw.length > 60) return false;
+  if (/[?\d]/.test(raw)) return false;
+  const candidate = nameCandidateOf(raw);
+  if (!candidate || candidate.split(" ").length > 4) return false;
+  return !NAME_STOPWORDS_RE.test(candidate);
 }
 
 // Returns the next onboarding reply, or null when the message is already a
@@ -787,12 +826,33 @@ function onboardingReply(text: string, ctx: ConversationContext): EngineResult |
   }
 
   if (step === 1) {
+    // Guard: "what can you do?" must not become the trader's name. Re-ask
+    // once; on the second non-name, fall back to the WhatsApp profile name
+    // (or "trader") and move on rather than looping forever.
+    if (!looksLikeName(text)) {
+      const attempts = Number(ctx.memory?.onboardingNameAttempts ?? 0);
+      if (attempts < 1) {
+        return {
+          reply:
+            "Happy to explain 🙂 I'm a trade *journal* — you text me trades in plain English, I sanity-check the numbers against the live market and log them. No tips, no market calls.\n\n" +
+            'First though: 1️⃣ what should I call you? Just your name, e.g. *"Rohan"*.',
+          memoryPatch: { onboardingNameAttempts: attempts + 1 },
+        };
+      }
+      const fallbackName = ctx.name && looksLikeName(ctx.name) ? cleanName(ctx.name) : "trader";
+      return {
+        reply:
+          `No stress — I'll call you *${fallbackName}* for now 🙂\n\n` +
+          "2️⃣ What do you usually trade? (e.g. NIFTY / BANKNIFTY / FINNIFTY / SENSEX — options or futures)",
+        memoryPatch: { traderName: fallbackName, onboardingStep: 2, onboardingNameAttempts: null },
+      };
+    }
     const traderName = cleanName(text);
     return {
       reply:
         `Nice to meet you, ${traderName} 🤝\n\n` +
         "2️⃣ What do you usually trade? (e.g. NIFTY / BANKNIFTY / FINNIFTY / SENSEX — options or futures)",
-      memoryPatch: { traderName, onboardingStep: 2 },
+      memoryPatch: { traderName, onboardingStep: 2, onboardingNameAttempts: null },
     };
   }
 
@@ -826,6 +886,175 @@ function onboardingReply(text: string, ctx: ConversationContext): EngineResult |
       `"bought 2 lots ${exampleInstrument} ${exampleStrike} CE at 120, sold at 150"`,
     memoryPatch: { usualLots, onboarded: true, onboardingStep: null },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Acknowledgments, corrections, undo — all deterministic (no AI call, so a
+// "thanks" or a typo fix never costs a credit and can never be mis-parsed).
+// ---------------------------------------------------------------------------
+
+// A whole-message acknowledgment must never get the journal-only lecture.
+const ACK_SINGLE = new Set([
+  "ok", "okay", "okk", "okie", "kk", "k", "cool", "nice", "great", "perfect",
+  "awesome", "super", "good", "fine", "sure", "done", "noted", "gotcha",
+  "haan", "acha", "accha", "sahi", "badhiya", "thanks", "thank", "thx", "ty",
+  "tysm", "thanku", "shukriya", "dhanyavad", "welcome", "cheers", "sorry",
+]);
+// Multi-word acks ("ok thanks", "got it", "thank you so much") — every word
+// must be harmless filler for the message to count as an ack.
+const ACK_FILLER = new Set([
+  "ok", "okay", "cool", "nice", "great", "perfect", "good", "fine", "sure",
+  "done", "noted", "got", "it", "thanks", "thank", "you", "u", "so", "much",
+  "a", "lot", "man", "bro", "bhai", "boss", "yaar", "buddy", "very", "that",
+  "is", "thats", "this", "helpful", "works", "job", "one", "bot", "sorry",
+]);
+
+export function isAcknowledgment(text: string): boolean {
+  const raw = text.trim();
+  if (!raw) return false;
+  // Emoji-only messages ("👍", "🙏🙏") are acknowledgments.
+  const noEmoji = raw.replace(/[\p{Extended_Pictographic}\p{Emoji_Component}\u200d\ufe0f]/gu, "").trim();
+  if (!noEmoji) return true;
+  const words = noEmoji
+    .toLowerCase()
+    .replace(/[^a-z ]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(" ")
+    .filter(Boolean);
+  if (!words.length || words.length > 5) return false;
+  if (words.length === 1) return ACK_SINGLE.has(words[0]);
+  return words.every((w) => ACK_FILLER.has(w));
+}
+
+const ACK_REPLIES = [
+  "👍",
+  "Anytime — keep the trades coming 📓",
+  "🙏 Here whenever you're ready to log the next one.",
+  "Noted 👍",
+];
+
+function ackReply(text: string, hasPending: boolean): string {
+  // Varies by message length so it doesn't feel canned, yet stays deterministic.
+  const base = ACK_REPLIES[text.trim().length % ACK_REPLIES.length];
+  return hasPending
+    ? `${base}\n\n(Your held trade is still waiting — reply *confirm* to log it, or resend it with fixed numbers.)`
+    : base;
+}
+
+const UNDO_RE =
+  /^(?:undo|undo (?:that|it|last|the last(?: trade)?)|(?:delete|remove) (?:that|it|last|my last|the last)(?: trade| one| entry)?|scratch that)[!. ]*$/i;
+const DISCARD_RE =
+  /^(?:no|nope|nah|cancel|discard|skip(?: it)?|drop (?:it|that)|leave (?:it|that)|don'?t log(?: it| that)?|wrong|galat)[!. ]*$/i;
+// Corrective phrasing — only trusted when the message is NOT itself a full
+// trade (localParse gate in the orchestrator) and a number/side/type is named.
+const CORRECTION_INTENT_RE =
+  /\b(?:actually|correction|correct that|i meant|meant to say|typo|my bad|oops|sorry|no wait|wait no|it was|that was|should (?:be|have been)|make (?:that|it)|change (?:that|it|the)|galti)\b|\bnot \d|\bnot (?:a )?(?:ce|pe|fut|call|put|buy|sell|long|short)\b/i;
+
+const CORRECTION_HELP_REPLY =
+  'I can fix your last trade — tell me like: *"exit was 250 not 150"*, *"3 lots not 2"*, or *"it was a PE not CE"*. To remove it entirely, reply *undo*.';
+
+export function tradeLabel(row: LoggedTradeRow): string {
+  const bits = [
+    row.side ? row.side.toUpperCase() : null,
+    row.lots != null ? `${row.lots} lot(s)` : null,
+    row.instrument,
+    row.strike != null ? String(row.strike) : null,
+    row.option_type,
+  ].filter(Boolean);
+  const core = bits.join(" ");
+  return row.entry != null && row.exit != null ? `${core} @ ${row.entry} → ${row.exit}` : core;
+}
+
+// A stored row back into a parseable record (numerics defensively coerced —
+// Postgres numeric columns can come back as strings).
+function rowToTradeRecord(row: LoggedTradeRow): TradeRecord {
+  return {
+    instrument: row.instrument ?? null,
+    strike: num(row.strike),
+    option_type: row.option_type ?? null,
+    side: row.side ?? null,
+    lots: num(row.lots),
+    entry: num(row.entry),
+    exit: num(row.exit),
+    stated_pnl: num(row.stated_pnl),
+    setup: row.setup ?? null,
+    conviction: num(row.conviction),
+    plan_adherent: row.plan_adherent ?? null,
+    notes: row.notes ?? null,
+    is_trade: true,
+  };
+}
+
+// Parse "field was X (not Y)" corrections against an existing record. Returns
+// the corrected record plus which fields changed.
+export function extractCorrections(
+  text: string,
+  current: TradeRecord
+): { updated: TradeRecord; changed: string[] } {
+  const t = " " + text.toLowerCase().replace(/,/g, " ").replace(/\s+/g, " ") + " ";
+  const updated: TradeRecord = { ...current };
+  const changed: string[] = [];
+  const set = <K extends keyof TradeRecord>(key: K, value: TradeRecord[K] | null) => {
+    if (value !== null && value !== undefined && value !== current[key]) {
+      updated[key] = value as TradeRecord[K];
+      changed.push(String(key));
+    }
+  };
+
+  // Up to two numbers right after a field keyword; the one that differs from
+  // the current value is the new one ("exit was 250 not 150" -> 250).
+  const numsNear = (kw: string): number[] => {
+    const m = t.match(
+      new RegExp(`\\b(?:${kw})\\b\\D{0,18}?(-?\\d+(?:\\.\\d+)?)(?:\\D{1,12}?(-?\\d+(?:\\.\\d+)?))?`, "i")
+    );
+    return m ? [m[1], m[2]].filter((s): s is string => !!s).map(Number) : [];
+  };
+  const pickNew = (cands: number[], cur: number | null): number | null => {
+    const fresh = cands.filter((c) => c !== cur);
+    return fresh.length ? fresh[0] : null;
+  };
+
+  // Close/open verbs depend on the side of the ORIGINAL trade: on a short,
+  // "sold at" names the entry and "covered at" the exit.
+  const entryKw =
+    current.side === "sell"
+      ? "entry|entered|entry price|sold at|shorted at|wrote at"
+      : "entry|entered|entry price|bought at|buy price|in at";
+  const exitKw =
+    current.side === "sell"
+      ? "exit|exited|exit price|covered at|covered|bought back at|bought back|cover price"
+      : "exit|exited|exit price|sold at|sold|out at|booked at|closed at";
+  set("entry", pickNew(numsNear(entryKw), current.entry));
+  set("exit", pickNew(numsNear(exitKw), current.exit));
+  set("strike", pickNew(numsNear("strike"), current.strike));
+
+  const lotsCands = numsNear("lots?");
+  const lotsBefore = t.match(/(-?\d+(?:\.\d+)?) ?lots?\b/);
+  if (lotsBefore) lotsCands.push(Number(lotsBefore[1]));
+  set("lots", pickNew(lotsCands, current.lots));
+
+  const pnlM = t.match(/\b(?:pnl|p&l|profit|loss|made|lost)\b\D{0,12}?(-?\d+(?:\.\d+)?) ?(k\b)?/i);
+  if (pnlM) {
+    let v = Number(pnlM[1]) * (pnlM[2] ? 1000 : 1);
+    if (v > 0 && /\b(?:loss|lost|down)\b/.test(t)) v = -v;
+    set("stated_pnl", pickNew([v], current.stated_pnl));
+  }
+
+  const sideM =
+    t.match(/\b(buy|long|sell|short)\b [^.]{0,10}?\bnot\b [^.]{0,10}?\b(?:buy|long|sell|short)\b/) ||
+    t.match(/\b(?:it was|should be|side (?:was|is|should be)?:?) (?:a )?(buy|long|sell|short)\b/);
+  if (sideM) set("side", sideM[1] === "buy" || sideM[1] === "long" ? "buy" : "sell");
+
+  const typeM =
+    t.match(/\b(ce|pe|fut|call|put)\b [^.]{0,10}?\bnot\b [^.]{0,10}?\b(?:ce|pe|fut|call|put)\b/) ||
+    t.match(/\b(?:it was|should be|make (?:that|it)) (?:a )?(ce|pe|fut|call|put)\b/);
+  if (typeM) {
+    const map: Record<string, OptionType> = { ce: "CE", call: "CE", pe: "PE", put: "PE", fut: "FUT" };
+    set("option_type", map[typeM[1]]);
+  }
+
+  return { updated, changed };
 }
 
 // ---------------------------------------------------------------------------
@@ -894,6 +1123,15 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
   const trimmed = text.trim();
   const lower = trimmed.toLowerCase();
 
+  // Read the remembered partial trade (if any, and still fresh).
+  const partialAtRaw = ctx.memory?.partialTradeAt;
+  const partialAt = typeof partialAtRaw === "string" ? Date.parse(partialAtRaw) : NaN;
+  const partialFresh = Number.isFinite(partialAt) && Date.now() - partialAt < PARTIAL_TTL_MS;
+  const partialTrade = partialFresh ? ((ctx.memory?.partialTrade as TradeRecord | null) ?? null) : null;
+  const partialMissing = partialFresh
+    ? ((ctx.memory?.partialTradeMissing as string[] | null) ?? null)
+    : null;
+
   // A pending trade is waiting on `confirm` (or an equivalent word).
   if (ctx.pendingTrade && isConfirmWord(trimmed)) {
     const row = finalizeTrade(ctx.pendingTrade.trade);
@@ -905,18 +1143,118 @@ async function handleTradeMessage(text: string, ctx: ConversationContext): Promi
     };
   }
 
+  // A bare `confirm` with nothing held must not round-trip the parser.
+  if (isConfirmWord(trimmed)) {
+    return { reply: "Nothing is waiting for confirmation 🙂 Send a trade and I'll log it." };
+  }
+
+  // "no" / "cancel" — discard whatever is in flight (held or half-given trade).
+  if (DISCARD_RE.test(trimmed)) {
+    if (ctx.pendingTrade || partialFresh) {
+      return {
+        reply: "Okay — discarded, nothing logged 👍",
+        pendingTrade: ctx.pendingTrade ? null : undefined,
+        memoryPatch: CLEAR_PARTIAL,
+      };
+    }
+    return { reply: "Nothing's pending 🙂 Send a trade whenever you're ready." };
+  }
+
+  // "undo" / "delete last": held trade → discard; else remove the last logged row.
+  if (UNDO_RE.test(trimmed)) {
+    if (ctx.pendingTrade) {
+      return {
+        reply: "Okay — discarded. That held trade was never logged.",
+        pendingTrade: null,
+        memoryPatch: CLEAR_PARTIAL,
+      };
+    }
+    if (partialFresh) {
+      return { reply: "Okay — dropped that unfinished trade. Send it fresh anytime.", memoryPatch: CLEAR_PARTIAL };
+    }
+    if (ctx.lastTrade?.id) {
+      const label = ctx.lastTrade.row ? tradeLabel(ctx.lastTrade.row) : "your last trade";
+      const pnl = num(ctx.lastTrade.row?.final_pnl);
+      return {
+        reply:
+          `🗑️ Deleted from your journal:\n${label}${pnl !== null ? ` (P&L ${fmtINR(pnl)})` : ""}\n\n` +
+          "Resend it anytime if that was a mistake.",
+        tradeToDelete: { id: ctx.lastTrade.id },
+      };
+    }
+    return { reply: "Your journal is empty — nothing to delete." };
+  }
+
+  // "thanks" / "ok" / 👍 — a warm one-liner, never the journal-only lecture.
+  if (isAcknowledgment(trimmed)) {
+    return { reply: ackReply(trimmed, !!ctx.pendingTrade) };
+  }
+
+  // #6 — corrections ("exit was 250 not 150") applied to the held trade if
+  // one exists, else to the last logged row. The localParse gate keeps full
+  // new-trade messages ("sold 2 lots … actually made 8k") out of this path,
+  // and a fresh partial takes priority (numbers there are completions).
+  const correctionSignal =
+    CORRECTION_INTENT_RE.test(lower) && /\d|\b(?:ce|pe|fut|call|put|buy|sell|long|short)\b/i.test(lower);
+  if (correctionSignal && !partialFresh && !localParse(trimmed).is_trade) {
+    if (ctx.pendingTrade) {
+      const { updated, changed } = extractCorrections(trimmed, ctx.pendingTrade.trade);
+      if (!changed.length) return { reply: CORRECTION_HELP_REPLY };
+      const { hardErrors, holdReasons } = await validateTrade(updated);
+      if (hardErrors.length) return { reply: buildHardRejectReply(hardErrors) };
+      const allHoldReasons = [...holdReasons];
+      if (updated.entry !== null && updated.entry === updated.exit) {
+        allHoldReasons.push("entry and exit are the same — this looks like a scratched trade (₹0 P&L)");
+      }
+      if (allHoldReasons.length) {
+        return {
+          reply: `✏️ Corrected (${changed.join(", ")}).\n\n` + buildHoldReply(allHoldReasons),
+          pendingTrade: { trade: updated, reasons: allHoldReasons },
+          memoryPatch: CLEAR_PARTIAL,
+        };
+      }
+      const row = finalizeTrade(updated);
+      const { mismatch, signFlip } = pnlMismatch(updated, row.computed_pnl);
+      return {
+        reply:
+          `✏️ Corrected (${changed.join(", ")}) — looks good now:\n` +
+          buildConfirmation(row, {
+            optionalMissing: optionalMissing(updated),
+            mismatch,
+            signFlip,
+            unsupportedInstrument: row.computed_pnl === null,
+          }),
+        tradeToLog: row,
+        pendingTrade: null,
+        memoryPatch: CLEAR_PARTIAL,
+      };
+    }
+    if (ctx.lastTrade?.id && ctx.lastTrade.row) {
+      const base = rowToTradeRecord(ctx.lastTrade.row);
+      const { updated, changed } = extractCorrections(trimmed, base);
+      if (!changed.length) return { reply: CORRECTION_HELP_REPLY };
+      // Plausibility holds are intentionally skipped on explicit edits — the
+      // trader just typed the number on purpose; hard errors still reject.
+      const hardErrors = hardRejectReasons(updated);
+      if (hardErrors.length) return { reply: buildHardRejectReply(hardErrors) };
+      const row = finalizeTrade(updated);
+      const { mismatch, signFlip } = pnlMismatch(updated, row.computed_pnl);
+      return {
+        reply: buildConfirmation(row, {
+          verb: `Updated (${changed.join(", ")})`,
+          mismatch,
+          signFlip,
+          unsupportedInstrument: row.computed_pnl === null,
+        }),
+        tradeToUpdate: { id: ctx.lastTrade.id, row },
+      };
+    }
+    return { reply: "Nothing logged yet to correct 🙂 Send the full trade and I'll journal it." };
+  }
+
   // Any other message clears a stale pending trade — it's being replaced by
   // whatever this new message turns out to be (a fresh trade, a question, etc).
   const clearsPending = ctx.pendingTrade ? null : undefined;
-
-  // Read the remembered partial trade (if any, and still fresh).
-  const partialAtRaw = ctx.memory?.partialTradeAt;
-  const partialAt = typeof partialAtRaw === "string" ? Date.parse(partialAtRaw) : NaN;
-  const partialFresh = Number.isFinite(partialAt) && Date.now() - partialAt < PARTIAL_TTL_MS;
-  const partialTrade = partialFresh ? ((ctx.memory?.partialTrade as TradeRecord | null) ?? null) : null;
-  const partialMissing = partialFresh
-    ? ((ctx.memory?.partialTradeMissing as string[] | null) ?? null)
-    : null;
 
   if (looksLikeQuestion(trimmed)) {
     return { reply: JOURNAL_ONLY_REPLY, pendingTrade: clearsPending };

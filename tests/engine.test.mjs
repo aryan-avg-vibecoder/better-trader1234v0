@@ -350,3 +350,148 @@ test("buildScorecardMessage includes stats and coaching line", () => {
   assert.match(msg, /₹1,000/);
   assert.match(msg, /Keep it up\./);
 });
+
+// ---------------------------------------------------------------------------
+// Phase 1 launch blockers #6/#8/#9 — corrections & undo, acknowledgments,
+// onboarding name validation. All deterministic paths: zero AI calls.
+// ---------------------------------------------------------------------------
+
+const JOURNAL_LECTURE = /personal trading journal/i;
+
+// A logged NIFTY long to correct/undo against: 2 lots, 120 -> 150 (+₹4,500).
+const loggedRow = () => ({
+  instrument: "NIFTY", strike: 24300, option_type: "CE", side: "buy", lots: 2,
+  entry: 120, exit: 150, stated_pnl: null, computed_pnl: 4500, final_pnl: 4500,
+  setup: null, conviction: null, plan_adherent: null, notes: null,
+  signature: "NIFTY|24300|CE|BUY|2|120|150", validated_against_market: true,
+});
+const ctxWithLastTrade = () => ({
+  memory: { onboarded: true },
+  pendingTrade: null,
+  lastTrade: { id: "trade-1", signature: loggedRow().signature, row: loggedRow() },
+});
+
+test("ack: 'thanks' gets a short friendly reply, never the lecture", async () => {
+  for (const msg of ["thanks", "ok", "Thank you so much 🙏", "👍", "got it"]) {
+    const res = await handleMessage(msg, freshCtx());
+    assert.ok(!JOURNAL_LECTURE.test(res.reply), `"${msg}" hit the lecture`);
+    assert.ok(res.reply.length < 120, `"${msg}" reply too long: ${res.reply}`);
+    assert.equal(res.tradeToLog, undefined);
+  }
+});
+
+test("ack with a held trade reminds about confirm and keeps it held", async () => {
+  const ctx = { ...freshCtx(), pendingTrade: { trade: localParse("bought 2 lots nifty 24300 ce at 120 sold at 120"), reasons: ["scratched"] } };
+  const res = await handleMessage("ok", ctx);
+  assert.match(res.reply, /confirm/i);
+  assert.equal(res.pendingTrade, undefined); // untouched — confirm still works after
+});
+
+test("bare 'confirm' with nothing pending gets a graceful reply, no parser trip", async () => {
+  const res = await handleMessage("confirm", freshCtx());
+  assert.match(res.reply, /Nothing is waiting/i);
+  assert.equal(res.tradeToLog, undefined);
+});
+
+test("'cancel' discards a held trade instead of the lecture", async () => {
+  const ctx = { ...freshCtx(), pendingTrade: { trade: localParse("bought 600 lots nifty 24300 ce at 120 sold at 150"), reasons: ["large"] } };
+  const res = await handleMessage("cancel", ctx);
+  assert.match(res.reply, /discarded/i);
+  assert.equal(res.pendingTrade, null);
+  assert.equal(res.tradeToLog, undefined);
+});
+
+test("undo deletes the last logged trade and says what went", async () => {
+  const res = await handleMessage("undo", ctxWithLastTrade());
+  assert.deepEqual(res.tradeToDelete, { id: "trade-1" });
+  assert.match(res.reply, /Deleted/i);
+  assert.match(res.reply, /NIFTY/);
+});
+
+test("undo with an empty journal says so", async () => {
+  const res = await handleMessage("delete last trade", freshCtx());
+  assert.match(res.reply, /nothing to delete/i);
+  assert.equal(res.tradeToDelete, undefined);
+});
+
+test("correction: 'exit was 250 not 150' updates the last trade and recomputes P&L", async () => {
+  const res = await handleMessage("exit was 250 not 150", ctxWithLastTrade());
+  assert.ok(res.tradeToUpdate, `expected an update, got reply: ${res.reply}`);
+  assert.equal(res.tradeToUpdate.id, "trade-1");
+  assert.equal(res.tradeToUpdate.row.exit, 250);
+  assert.equal(res.tradeToUpdate.row.computed_pnl, (250 - 120) * 2 * LOT_SIZES.NIFTY);
+  assert.match(res.reply, /Updated \(exit\)/i);
+});
+
+test("correction: '3 lots not 2' updates the lot count", async () => {
+  const res = await handleMessage("3 lots not 2", ctxWithLastTrade());
+  assert.ok(res.tradeToUpdate, `expected an update, got reply: ${res.reply}`);
+  assert.equal(res.tradeToUpdate.row.lots, 3);
+  assert.equal(res.tradeToUpdate.row.computed_pnl, (150 - 120) * 3 * LOT_SIZES.NIFTY);
+});
+
+test("correction: 'it was a PE not CE' flips the option type", async () => {
+  const res = await handleMessage("it was a PE not CE", ctxWithLastTrade());
+  assert.ok(res.tradeToUpdate, `expected an update, got reply: ${res.reply}`);
+  assert.equal(res.tradeToUpdate.row.option_type, "PE");
+});
+
+test("correction to a nonsense number is hard-rejected, row untouched", async () => {
+  const res = await handleMessage("exit was 0 not 150", ctxWithLastTrade());
+  assert.equal(res.tradeToUpdate, undefined);
+  assert.match(res.reply, /doesn't quite add up/i);
+});
+
+test("correction with nothing logged points at logging first", async () => {
+  const res = await handleMessage("exit was 250 not 150", freshCtx());
+  assert.equal(res.tradeToUpdate, undefined);
+  assert.match(res.reply, /Nothing logged yet/i);
+});
+
+test("correction fixes a held (scratched) trade and logs it when clean", async () => {
+  const trade = localParse(`bought 2 lots nifty ${niftyStrike()} ce at 120 sold at 120`);
+  const ctx = { ...freshCtx(), pendingTrade: { trade, reasons: ["scratched"] } };
+  const res = await handleMessage("exit was 150 actually", ctx);
+  assert.ok(res.tradeToLog, `expected a logged trade, got reply: ${res.reply}`);
+  assert.equal(res.tradeToLog.exit, 150);
+  assert.equal(res.pendingTrade, null);
+  assert.match(res.reply, /Corrected \(exit\)/i);
+});
+
+test("a full new trade with 'actually' still logs as a NEW trade, not a correction", async () => {
+  const ctx = ctxWithLastTrade();
+  const res = await handleMessage(
+    `actually bought 3 lots banknifty ${bankniftyStrike()} ce at 200, sold at 260`,
+    ctx
+  );
+  assert.equal(res.tradeToUpdate, undefined, `should not edit: ${res.reply}`);
+  assert.ok(res.tradeToLog, `expected a new logged trade, got: ${res.reply}`);
+  assert.equal(res.tradeToLog.lots, 3);
+});
+
+test("onboarding: a question as the name answer re-asks instead of 'Nice to meet you, What Can You Do'", async () => {
+  const ctx = { memory: { onboardingStep: 1 }, pendingTrade: null, lastTrade: null };
+  const res = await handleMessage("what can you do?", ctx);
+  assert.ok(!/nice to meet you/i.test(res.reply), `accepted a question as a name: ${res.reply}`);
+  assert.match(res.reply, /call you/i); // re-asks the name question
+  assert.equal(res.memoryPatch?.traderName, undefined);
+});
+
+test("onboarding: second non-name falls back to the profile name and moves on", async () => {
+  const ctx = {
+    memory: { onboardingStep: 1, onboardingNameAttempts: 1 },
+    pendingTrade: null,
+    lastTrade: null,
+    name: "Aryan Jain",
+  };
+  const res = await handleMessage("why do you need that", ctx);
+  assert.equal(res.memoryPatch?.traderName, "Aryan Jain");
+  assert.match(res.reply, /What do you usually trade/i); // question 2
+});
+
+test("onboarding: a real name still works, including 'call me X' phrasing", async () => {
+  const ctx = { memory: { onboardingStep: 1 }, pendingTrade: null, lastTrade: null };
+  const res = await handleMessage("call me Rohan", ctx);
+  assert.equal(res.memoryPatch?.traderName, "Rohan");
+  assert.match(res.reply, /Nice to meet you, Rohan/);
+});

@@ -127,6 +127,35 @@ production domain. `vercel.json` already declares the three cron schedules (all 
 Vercel automatically sends `Authorization: Bearer $CRON_SECRET` on cron-triggered requests, which is what
 `lib/cronAuth.ts` checks for. Confirm they're firing under Vercel → Project → Cron Jobs → logs.
 
+## 6. Nudge templates — reaching users OUTSIDE the 24h window
+
+Free-form text only delivers within 24h of the user's last message. The cron routes now attempt an
+**approved template message** for everyone else — but only once you finish the Meta-side process:
+
+1. **Fix the WABA payment method** (Business Manager → Billing). Until then template sends fail with
+   error `141006` — the code logs the failure and alerts you, it can't work around it.
+2. **Create + submit templates** in WhatsApp Manager → Message templates (category *Utility*, language
+   English). Suggested static bodies (no `{{1}}` variables — the code sends them parameterless):
+   - `bt_premarket_nudge` — "Market opens soon. Open your Better Trader journal and text your plan for
+     the day before the bell."
+   - `bt_postmarket_nudge` — "Market's closed. Reply here with today's trades (or 'no trades today') to
+     keep your journal complete."
+   - `bt_weekly_scorecard` — "Your Better Trader weekly scorecard is ready. Reply 'hi' and I'll send it
+     over."
+3. **Set the env vars** (Vercel → Settings → Environment Variables) once approved:
+   `WHATSAPP_TEMPLATE_PREMARKET`, `WHATSAPP_TEMPLATE_POSTMARKET`, `WHATSAPP_TEMPLATE_SCORECARD`
+   (exact template names), optional `WHATSAPP_TEMPLATE_LANG` (default `en`).
+
+Unset vars = those users are counted in `skippedNoWindow` in the cron JSON and a warning is logged, so
+the gap is visible instead of silent. The scorecard template is a *re-engagement ping* — the trader's
+reply reopens the 24h window (the scorecard itself needs a variable-rich template or a fetch command,
+later).
+
+**Delivery alerting:** set `ALERT_PHONE` (your own WhatsApp number, digits with country code) and any
+reply/nudge that still fails after the built-in retries pings you on WhatsApp. Failed webhook replies
+are also remembered and automatically prepended to the bot's next reply to that user ("📬 Catching you
+up…"), so a dropped confirmation is never lost.
+
 ## Notes / known gaps
 
 - **Lot sizes and Yahoo symbols** (`lib/engine.ts`) are hard-coded and NSE revises lot sizes periodically —
@@ -135,8 +164,8 @@ Vercel automatically sends `Authorization: Bearer $CRON_SECRET` on cron-triggere
   `null`, market-band validation is skipped) rather than blocking a trade.
 - **Google Meet invites** for the weekly review (`lib/calendar.ts`) are a stub — the interface exists but
   Google OAuth isn't wired up.
-- **Business-initiated nudges** outside the 24h customer-service window are skipped, not sent via an
-  approved template — no WhatsApp message template has been submitted/approved in this build.
+- **Business-initiated nudges** outside the 24h window need the template setup in §6 — until the WABA
+  payment method + template approvals are done, those sends are counted and logged as skipped.
 - The webhook processes messages synchronously within the request (no queue); Meta's `whatsapp_msg_id`
   uniqueness constraint makes retries safe if a request ever runs long.
 
