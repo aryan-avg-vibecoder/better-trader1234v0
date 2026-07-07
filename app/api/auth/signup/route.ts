@@ -1,48 +1,34 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase";
-import { sendWhatsAppMessage, sendAdminAlert } from "@/lib/whatsapp";
+import { sendWhatsAppMessage } from "@/lib/whatsapp";
 import {
   hashPassword,
   isValidEmail,
   normalizeIndianPhone,
-  setSessionCookie,
+  generateOtp,
+  hashOtp,
   type AccountRecord,
 } from "@/lib/auth";
-import { brokerLabel, isKnownBroker } from "@/lib/brokers";
+import { isKnownBroker } from "@/lib/brokers";
 import { rateLimit, clientIp, pruneRateEvents } from "@/lib/ratelimit";
 
 export const runtime = "nodejs";
 
-// Registering on the website IS registering with the bot: the account lives on
-// the same conversations row the WhatsApp webhook resolves by phone, and the
-// welcome text goes out at the moment of signup. The send is best-effort —
-// business-initiated texts only deliver inside Meta's rules (test-number
-// recipient list / 24h window / approved template), so a failed send never
-// fails the signup.
+// Step 1 of signup: verify the person controls the WhatsApp number BEFORE any
+// account exists or any marketing text is sent. This endpoint validates the
+// form, stages it in `phone_verifications`, and sends a 6-digit code. The
+// account is materialised only in /api/auth/signup/verify once the code is
+// confirmed — so signup can no longer fire an unsolicited WhatsApp at a number
+// the requester doesn't own. `AccountRecord` import kept for the staged shape.
+export type { AccountRecord };
 
-function firstName(full: string): string {
-  return full.trim().split(/\s+/)[0] || "trader";
-}
+const OTP_TTL_MS = 10 * 60 * 1000;
 
-function istNowLabel(): string {
-  return new Intl.DateTimeFormat("en-IN", {
-    timeZone: "Asia/Kolkata",
-    day: "2-digit",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(new Date());
-}
-
-function welcomeText(name: string, broker: string): string {
+function otpText(code: string): string {
   return (
-    `Hi ${firstName(name)}! 👋 Welcome to *Better Trader* — your trading journal, right here on WhatsApp.\n\n` +
-    `✅ Your number is registered (broker: ${broker}).\n` +
-    `🆓 The service is *free* right now — paid plans come later.\n\n` +
-    `Text me your first trade in plain language, e.g.:\n` +
-    `_bought 2 lots nifty 24500 CE at 118, sold at 146_\n\n` +
-    `I'll parse it, sanity-check it against the live market, and log it to your journal. Type /help anytime.`
+    `*${code}* is your Better Trader verification code.\n\n` +
+    `Enter it on the signup page to connect this number. It expires in 10 minutes.\n` +
+    `If you didn't request this, ignore this message.`
   );
 }
 
@@ -73,28 +59,29 @@ export async function POST(req: NextRequest) {
 
   const supabase = supabaseAdmin();
 
-  // Rate limit valid-shaped attempts, per IP and per phone. The welcome text
-  // goes to WHATEVER number is typed with NO ownership check — so an
-  // unthrottled signup endpoint is an unsolicited-WhatsApp cannon that can
-  // get the business number banned by Meta. Both windows are strict.
+  // Rate limit per IP and per phone. Even though the code — not a marketing
+  // message — is what goes out now, an unthrottled OTP endpoint is still an
+  // SMS/WhatsApp-bomb vector, so both windows stay strict.
   const ip = clientIp(req);
   const [ipLimit, phoneLimit] = await Promise.all([
     rateLimit(supabase, `signup:ip:${ip}`, 6, 60 * 60 * 1000), // 6 / hour / IP
-    rateLimit(supabase, `signup:phone:${phone}`, 3, 24 * 60 * 60 * 1000), // 3 / day / number
+    rateLimit(supabase, `signup:phone:${phone}`, 5, 60 * 60 * 1000), // 5 codes / hour / number
   ]);
   if (!ipLimit.allowed || !phoneLimit.allowed) {
     const retry = Math.max(ipLimit.retryAfterSec, phoneLimit.retryAfterSec);
     return NextResponse.json(
-      { error: "Too many signup attempts. Please try again later." },
+      { error: "Too many attempts. Please wait a while and try again." },
       { status: 429, headers: { "Retry-After": String(retry) } }
     );
   }
   pruneRateEvents(supabase);
 
-  // One account per phone AND per email.
+  // Fast feedback: reject already-registered phone/email before sending a code.
+  // The account is only truly created (and uniqueness finally enforced) at
+  // verify time.
   const { data: byPhone } = await supabase
     .from("conversations")
-    .select("id, name, email, memory")
+    .select("id, memory")
     .eq("phone", phone)
     .maybeSingle();
   if (byPhone && (byPhone.memory as Record<string, unknown>)?.account) {
@@ -105,7 +92,7 @@ export async function POST(req: NextRequest) {
   }
   const { data: byEmail } = await supabase
     .from("conversations")
-    .select("id, memory")
+    .select("id")
     .eq("email", email)
     .not("memory->account", "is", null)
     .maybeSingle();
@@ -113,68 +100,43 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "This email is already registered — log in instead." }, { status: 409 });
   }
 
-  const account: AccountRecord = {
-    passwordHash: hashPassword(password),
+  // Stage the signup + code. Upsert on phone so a resend replaces the previous
+  // code and resets the wrong-attempt counter. Password is already scrypt'd.
+  const code = generateOtp();
+  const staged = {
+    phone,
+    otp_hash: hashOtp(code),
+    attempts: 0,
+    name,
+    email,
     broker,
-    plan: "free",
-    signedUpAt: new Date().toISOString(),
+    password_hash: hashPassword(password),
+    expires_at: new Date(Date.now() + OTP_TTL_MS).toISOString(),
+    created_at: new Date().toISOString(),
   };
-
-  let conversationId: string;
-  if (byPhone) {
-    // They've texted the bot before signing up on the website — attach the
-    // account to the existing journal instead of losing it.
-    const memory = { ...((byPhone.memory as Record<string, unknown>) ?? {}), account };
-    const patch: Record<string, unknown> = { memory, email };
-    if (!byPhone.name) patch.name = name;
-    const { error } = await supabase.from("conversations").update(patch).eq("id", byPhone.id);
-    if (error) {
-      console.error("signup: failed to attach account", error);
-      return NextResponse.json({ error: "Could not create your account — try again." }, { status: 500 });
-    }
-    conversationId = byPhone.id as string;
-  } else {
-    const { data: created, error } = await supabase
-      .from("conversations")
-      .insert({ phone, name, email, memory: { account } })
-      .select("id")
-      .single();
-    if (error || !created) {
-      // Unique violation = a concurrent signup won the race on this phone or
-      // email (DB constraint, not our TOCTOU check). Treat as "already exists".
-      if ((error as { code?: string })?.code === "23505") {
-        return NextResponse.json(
-          { error: "This email or number is already registered — log in instead." },
-          { status: 409 }
-        );
-      }
-      console.error("signup: insert failed", error);
-      return NextResponse.json({ error: "Could not create your account — try again." }, { status: 500 });
-    }
-    conversationId = created.id as string;
+  const { error: upsertErr } = await supabase
+    .from("phone_verifications")
+    .upsert(staged, { onConflict: "phone" });
+  if (upsertErr) {
+    console.error("signup: failed to stage verification", upsertErr.message);
+    return NextResponse.json({ error: "Something went wrong — please try again." }, { status: 500 });
   }
+  void supabase.rpc("prune_phone_verifications"); // best-effort GC
 
-  // The bot texts the new number right now (IST) — best-effort.
-  const label = brokerLabel(broker);
-  const send = await sendWhatsAppMessage(phone, welcomeText(name, label));
-  const welcomeSend = {
-    ok: send.ok,
-    at: new Date().toISOString(),
-    ...(send.ok ? {} : { error: JSON.stringify(send.error)?.slice(0, 300) }),
-  };
-  await supabase
-    .from("conversations")
-    .update({ memory: { ...(byPhone?.memory as Record<string, unknown> ?? {}), account: { ...account, welcomeSend } } })
-    .eq("id", conversationId);
+  // Send the code. If it can't be delivered we can't prove ownership, so the
+  // signup does NOT proceed — the staged row is dropped and the user is told.
+  const send = await sendWhatsAppMessage(phone, otpText(code));
   if (!send.ok) {
-    console.warn("signup: welcome text not delivered", welcomeSend.error);
+    await supabase.from("phone_verifications").delete().eq("phone", phone);
+    console.warn("signup: OTP send failed", JSON.stringify(send.error)?.slice(0, 300));
+    return NextResponse.json(
+      {
+        error:
+          "Couldn't send your code on WhatsApp. Double-check the number is on WhatsApp and try again.",
+      },
+      { status: 502 }
+    );
   }
 
-  // Tell the founder a customer just signed up (best-effort, never throws).
-  await sendAdminAlert(
-    `🆕 Website signup — ${name} · +${phone} · ${label} · ${email} · ${istNowLabel()} IST · welcome text ${send.ok ? "delivered ✅" : "NOT delivered (outside Meta test-recipient/24h rules) ⚠️"}`
-  );
-
-  await setSessionCookie({ cid: conversationId, phone, name });
-  return NextResponse.json({ ok: true, name, phone, welcomeSent: send.ok });
+  return NextResponse.json({ ok: true, step: "verify", phone });
 }

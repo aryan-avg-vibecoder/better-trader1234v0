@@ -40,6 +40,16 @@ export default function SignupPage() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Two stages: fill the form → get a WhatsApp code → enter it. The account is
+  // only created once the code checks out on the server.
+  const [stage, setStage] = useState<"form" | "verify">("form");
+  const [code, setCode] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+
+  function payload() {
+    return { name, email, phone, broker, password };
+  }
+
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (pending) return;
@@ -53,11 +63,41 @@ export default function SignupPage() {
       const res = await fetch("/api/auth/signup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, email, phone, broker, password }),
+        body: JSON.stringify(payload()),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.error ?? "Something went wrong — try again.");
+        setPending(false);
+        return;
+      }
+      setNotice(`We sent a 6-digit code on WhatsApp to +91 ${phone}.`);
+      setStage("verify");
+      setPending(false);
+    } catch {
+      setError("Network error — check your connection and try again.");
+      setPending(false);
+    }
+  }
+
+  async function handleVerify(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (pending) return;
+    setError(null);
+    if (!/^\d{6}$/.test(code)) {
+      setError("Enter the 6-digit code from WhatsApp.");
+      return;
+    }
+    setPending(true);
+    try {
+      const res = await fetch("/api/auth/signup/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone, code }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error ?? "Couldn't verify that code — try again.");
         setPending(false);
         return;
       }
@@ -68,114 +108,205 @@ export default function SignupPage() {
     }
   }
 
+  async function handleResend() {
+    if (pending) return;
+    setError(null);
+    setNotice(null);
+    setPending(true);
+    try {
+      const res = await fetch("/api/auth/signup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload()),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error ?? "Couldn't resend the code — try again.");
+      } else {
+        setNotice(`New code sent on WhatsApp to +91 ${phone}.`);
+        setCode("");
+      }
+    } catch {
+      setError("Network error — check your connection and try again.");
+    }
+    setPending(false);
+  }
+
+  function backToForm() {
+    setStage("form");
+    setCode("");
+    setError(null);
+    setNotice(null);
+  }
+
   return (
     <AuthShell>
       <div className="flex w-full max-w-md flex-col gap-5">
         <ModeSwitch active="signup" />
         <Card>
           <CardHeader>
-            <CardTitle className="text-2xl">Start your journal</CardTitle>
-            <CardDescription>Two minutes to connect. Free while in beta.</CardDescription>
+            <CardTitle className="text-2xl">
+              {stage === "form" ? "Start your journal" : "Verify your WhatsApp"}
+            </CardTitle>
+            <CardDescription>
+              {stage === "form"
+                ? "Two minutes to connect. Free while in beta."
+                : "Enter the code we just sent you on WhatsApp."}
+            </CardDescription>
           </CardHeader>
           <CardContent>
-            <form onSubmit={handleSubmit} noValidate>
-              <FieldGroup>
-                {error && (
-                  <Alert variant="destructive" role="alert">
-                    <AlertTitle>{error}</AlertTitle>
-                  </Alert>
-                )}
-                <Field>
-                  <FieldLabel htmlFor="name">Full name</FieldLabel>
-                  <Input
-                    id="name"
-                    autoComplete="name"
-                    placeholder="Aryan Jain"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    required
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="email">Email</FieldLabel>
-                  <Input
-                    id="email"
-                    type="email"
-                    autoComplete="email"
-                    placeholder="name@email.com"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    required
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="phone">WhatsApp number</FieldLabel>
-                  <InputGroup>
-                    <InputGroupAddon>
-                      <InputGroupText>+91</InputGroupText>
-                    </InputGroupAddon>
-                    <InputGroupInput
-                      id="phone"
-                      type="tel"
+            {stage === "form" ? (
+              <form onSubmit={handleSubmit} noValidate>
+                <FieldGroup>
+                  {error && (
+                    <Alert variant="destructive" role="alert">
+                      <AlertTitle>{error}</AlertTitle>
+                    </Alert>
+                  )}
+                  <Field>
+                    <FieldLabel htmlFor="name">Full name</FieldLabel>
+                    <Input
+                      id="name"
+                      autoComplete="name"
+                      placeholder="Aryan Jain"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      required
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="email">Email</FieldLabel>
+                    <Input
+                      id="email"
+                      type="email"
+                      autoComplete="email"
+                      placeholder="name@email.com"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      required
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="phone">WhatsApp number</FieldLabel>
+                    <InputGroup>
+                      <InputGroupAddon>
+                        <InputGroupText>+91</InputGroupText>
+                      </InputGroupAddon>
+                      <InputGroupInput
+                        id="phone"
+                        type="tel"
+                        inputMode="numeric"
+                        autoComplete="tel-national"
+                        placeholder="98765 43210"
+                        value={phone}
+                        onChange={(e) => setPhone(e.target.value)}
+                        required
+                      />
+                    </InputGroup>
+                    <FieldDescription>
+                      We&apos;ll send a one-time code here to confirm it&apos;s yours.
+                    </FieldDescription>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="broker">Your broker</FieldLabel>
+                    <Select value={broker} onValueChange={setBroker}>
+                      <SelectTrigger id="broker" className="w-full">
+                        <SelectValue placeholder="Where do you trade?" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          {BROKERS.map((b) => (
+                            <SelectItem key={b.id} value={b.id}>
+                              {b.label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="password">Password</FieldLabel>
+                    <InputGroup>
+                      <InputGroupInput
+                        id="password"
+                        type={showPassword ? "text" : "password"}
+                        autoComplete="new-password"
+                        placeholder="At least 8 characters"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        required
+                        minLength={8}
+                      />
+                      <InputGroupAddon align="inline-end">
+                        <InputGroupButton
+                          type="button"
+                          aria-label={showPassword ? "Hide password" : "Show password"}
+                          onClick={() => setShowPassword((s) => !s)}
+                        >
+                          {showPassword ? <EyeOff /> : <Eye />}
+                        </InputGroupButton>
+                      </InputGroupAddon>
+                    </InputGroup>
+                  </Field>
+                  <Button type="submit" size="lg" disabled={pending} className="w-full">
+                    {pending && <Spinner data-icon="inline-start" />}
+                    {pending ? "Sending code…" : "Send WhatsApp code →"}
+                  </Button>
+                </FieldGroup>
+              </form>
+            ) : (
+              <form onSubmit={handleVerify} noValidate>
+                <FieldGroup>
+                  {error && (
+                    <Alert variant="destructive" role="alert">
+                      <AlertTitle>{error}</AlertTitle>
+                    </Alert>
+                  )}
+                  {notice && !error && (
+                    <Alert role="status">
+                      <AlertTitle>{notice}</AlertTitle>
+                    </Alert>
+                  )}
+                  <Field>
+                    <FieldLabel htmlFor="code">6-digit code</FieldLabel>
+                    <Input
+                      id="code"
                       inputMode="numeric"
-                      autoComplete="tel-national"
-                      placeholder="98765 43210"
-                      value={phone}
-                      onChange={(e) => setPhone(e.target.value)}
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      placeholder="123456"
+                      value={code}
+                      onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      autoFocus
                       required
                     />
-                  </InputGroup>
-                  <FieldDescription>
-                    This is where your bot texts you — right after you sign up.
-                  </FieldDescription>
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="broker">Your broker</FieldLabel>
-                  <Select value={broker} onValueChange={setBroker}>
-                    <SelectTrigger id="broker" className="w-full">
-                      <SelectValue placeholder="Where do you trade?" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        {BROKERS.map((b) => (
-                          <SelectItem key={b.id} value={b.id}>
-                            {b.label}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="password">Password</FieldLabel>
-                  <InputGroup>
-                    <InputGroupInput
-                      id="password"
-                      type={showPassword ? "text" : "password"}
-                      autoComplete="new-password"
-                      placeholder="At least 8 characters"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      required
-                      minLength={8}
-                    />
-                    <InputGroupAddon align="inline-end">
-                      <InputGroupButton
-                        type="button"
-                        aria-label={showPassword ? "Hide password" : "Show password"}
-                        onClick={() => setShowPassword((s) => !s)}
-                      >
-                        {showPassword ? <EyeOff /> : <Eye />}
-                      </InputGroupButton>
-                    </InputGroupAddon>
-                  </InputGroup>
-                </Field>
-                <Button type="submit" size="lg" disabled={pending} className="w-full">
-                  {pending && <Spinner data-icon="inline-start" />}
-                  {pending ? "Creating your account…" : "Create account & connect WhatsApp →"}
-                </Button>
-              </FieldGroup>
-            </form>
+                    <FieldDescription>Sent on WhatsApp to +91 {phone}. Expires in 10 minutes.</FieldDescription>
+                  </Field>
+                  <Button type="submit" size="lg" disabled={pending} className="w-full">
+                    {pending && <Spinner data-icon="inline-start" />}
+                    {pending ? "Verifying…" : "Verify & create account →"}
+                  </Button>
+                  <div className="flex items-center justify-between text-sm">
+                    <button
+                      type="button"
+                      onClick={handleResend}
+                      disabled={pending}
+                      className="font-medium text-primary hover:underline disabled:opacity-50"
+                    >
+                      Resend code
+                    </button>
+                    <button
+                      type="button"
+                      onClick={backToForm}
+                      disabled={pending}
+                      className="text-muted-foreground hover:underline disabled:opacity-50"
+                    >
+                      Change number
+                    </button>
+                  </div>
+                </FieldGroup>
+              </form>
+            )}
           </CardContent>
         </Card>
         <p className="text-center text-sm text-muted-foreground">

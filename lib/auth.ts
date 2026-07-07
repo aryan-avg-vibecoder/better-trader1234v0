@@ -1,5 +1,12 @@
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { cookies } from "next/headers";
+import { createHmac, randomBytes, randomInt, scryptSync, timingSafeEqual } from "node:crypto";
+
+// next/headers is imported lazily inside the cookie helpers below so this
+// module's pure crypto (passwords, OTP, tokens) can be unit-tested in plain
+// Node — a static top-level import of it fails to resolve outside Next.
+async function cookieJar() {
+  const { cookies } = await import("next/headers");
+  return cookies();
+}
 
 // Customer accounts are stored on the existing `conversations` row (one phone =
 // one account = one bot conversation) inside the namespaced `memory.account`
@@ -56,6 +63,26 @@ export function verifyPassword(password: string, stored: string): boolean {
   return candidate.length === expected.length && timingSafeEqual(candidate, expected);
 }
 
+// --- OTP codes (signup phone verification) ---
+
+// 6-digit numeric, uniformly random (crypto, not Math.random). Leading zeros
+// preserved so "004213" is a valid code.
+export function generateOtp(): string {
+  return String(randomInt(0, 1_000_000)).padStart(6, "0");
+}
+
+// Stored as an HMAC over the app secret, never the raw code — a DB read can't
+// reveal live codes. Domain-separated from session signing by the "otp:" tag.
+export function hashOtp(code: string): string {
+  return createHmac("sha256", secret()).update(`otp:${code}`).digest("base64url");
+}
+
+export function verifyOtp(code: string, storedHash: string): boolean {
+  const a = Buffer.from(hashOtp(code));
+  const b = Buffer.from(storedHash);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 // --- session tokens (HMAC-signed, cookie-borne) ---
 
 function sign(data: string): string {
@@ -88,7 +115,7 @@ export function verifySessionToken(token: string | undefined | null): SessionPay
 }
 
 export async function setSessionCookie(payload: Omit<SessionPayload, "exp">): Promise<void> {
-  const jar = await cookies();
+  const jar = await cookieJar();
   jar.set(SESSION_COOKIE, createSessionToken(payload), {
     httpOnly: true,
     sameSite: "lax",
@@ -99,12 +126,12 @@ export async function setSessionCookie(payload: Omit<SessionPayload, "exp">): Pr
 }
 
 export async function clearSessionCookie(): Promise<void> {
-  const jar = await cookies();
+  const jar = await cookieJar();
   jar.set(SESSION_COOKIE, "", { httpOnly: true, sameSite: "lax", path: "/", maxAge: 0 });
 }
 
 export async function getSession(): Promise<SessionPayload | null> {
-  const jar = await cookies();
+  const jar = await cookieJar();
   return verifySessionToken(jar.get(SESSION_COOKIE)?.value);
 }
 
