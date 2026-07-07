@@ -26,12 +26,18 @@ export interface SessionPayload {
 }
 
 function secret(): string {
-  // No dedicated AUTH_SECRET is provisioned yet; fall back to secrets that are
-  // always present in this deployment so sessions work with zero new env vars.
-  const s =
-    process.env.AUTH_SECRET || process.env.META_APP_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!s) throw new Error("No AUTH_SECRET / META_APP_SECRET / SUPABASE_SERVICE_ROLE_KEY configured");
-  return s;
+  // Prefer a dedicated AUTH_SECRET. The fallbacks keep sessions working with
+  // zero new env vars, but they reuse secrets from other trust domains:
+  // rotating META_APP_SECRET (a webhook-security action) would silently log
+  // out every customer. Warn loudly so prod gets its own AUTH_SECRET.
+  if (process.env.AUTH_SECRET) return process.env.AUTH_SECRET;
+  const fallback = process.env.META_APP_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!fallback) throw new Error("No AUTH_SECRET / META_APP_SECRET / SUPABASE_SERVICE_ROLE_KEY configured");
+  console.warn(
+    "auth: AUTH_SECRET is not set — signing sessions with a shared fallback secret. " +
+      "Set a dedicated AUTH_SECRET in the environment before launch."
+  );
+  return fallback;
 }
 
 // --- passwords (scrypt, no external deps) ---

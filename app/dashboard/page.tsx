@@ -190,6 +190,15 @@ export default function CustomerDashboard() {
 
   const csvHref = useMemo(() => {
     if (!data?.trades.length) return null;
+    // RFC-4180 quoting + formula-injection guard: a cell starting with = + - @
+    // or a control char would run as a formula if the CSV is opened in Excel /
+    // Sheets, so prefix it with a single quote. setup/notes are free text the
+    // trader typed, so they get the full treatment.
+    const cell = (v: unknown): string => {
+      let s = v == null ? "" : String(v);
+      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+    };
     const head = "time_ist,instrument,strike,type,side,lots,entry,exit,pnl,setup,plan_adherent,notes";
     const rows = data.trades.map((t) =>
       [
@@ -202,10 +211,12 @@ export default function CustomerDashboard() {
         t.entry ?? "",
         t.exit ?? "",
         tradePnl(t) ?? "",
-        (t.setup ?? "").replaceAll(",", ";"),
+        t.setup ?? "",
         t.plan_adherent ?? "",
-        (t.notes ?? "").replaceAll(",", ";").replaceAll("\n", " "),
-      ].join(",")
+        t.notes ?? "",
+      ]
+        .map(cell)
+        .join(",")
     );
     return `data:text/csv;charset=utf-8,${encodeURIComponent([head, ...rows].join("\n"))}`;
   }, [data]);

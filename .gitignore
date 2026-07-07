@@ -12,3 +12,6 @@ out
 .env*
 .DS_Store
 tsconfig.tsbuildinfo
+
+# MCP config holds a real Supabase access token in the working copy — never track it
+.mcp.json

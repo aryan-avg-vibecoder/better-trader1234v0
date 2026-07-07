@@ -9,6 +9,7 @@ import {
   type AccountRecord,
 } from "@/lib/auth";
 import { brokerLabel, isKnownBroker } from "@/lib/brokers";
+import { rateLimit, clientIp, pruneRateEvents } from "@/lib/ratelimit";
 
 export const runtime = "nodejs";
 
@@ -72,6 +73,24 @@ export async function POST(req: NextRequest) {
 
   const supabase = supabaseAdmin();
 
+  // Rate limit valid-shaped attempts, per IP and per phone. The welcome text
+  // goes to WHATEVER number is typed with NO ownership check — so an
+  // unthrottled signup endpoint is an unsolicited-WhatsApp cannon that can
+  // get the business number banned by Meta. Both windows are strict.
+  const ip = clientIp(req);
+  const [ipLimit, phoneLimit] = await Promise.all([
+    rateLimit(supabase, `signup:ip:${ip}`, 6, 60 * 60 * 1000), // 6 / hour / IP
+    rateLimit(supabase, `signup:phone:${phone}`, 3, 24 * 60 * 60 * 1000), // 3 / day / number
+  ]);
+  if (!ipLimit.allowed || !phoneLimit.allowed) {
+    const retry = Math.max(ipLimit.retryAfterSec, phoneLimit.retryAfterSec);
+    return NextResponse.json(
+      { error: "Too many signup attempts. Please try again later." },
+      { status: 429, headers: { "Retry-After": String(retry) } }
+    );
+  }
+  pruneRateEvents(supabase);
+
   // One account per phone AND per email.
   const { data: byPhone } = await supabase
     .from("conversations")
@@ -121,6 +140,14 @@ export async function POST(req: NextRequest) {
       .select("id")
       .single();
     if (error || !created) {
+      // Unique violation = a concurrent signup won the race on this phone or
+      // email (DB constraint, not our TOCTOU check). Treat as "already exists".
+      if ((error as { code?: string })?.code === "23505") {
+        return NextResponse.json(
+          { error: "This email or number is already registered — log in instead." },
+          { status: 409 }
+        );
+      }
       console.error("signup: insert failed", error);
       return NextResponse.json({ error: "Could not create your account — try again." }, { status: 500 });
     }
