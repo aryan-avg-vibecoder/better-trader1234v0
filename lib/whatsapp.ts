@@ -109,6 +109,34 @@ export async function sendWhatsAppTemplate(
   });
 }
 
+// One-time-password delivery via an approved AUTHENTICATION-category template.
+// This is the ONLY way to reach a user who hasn't messaged the business in the
+// last 24h — i.e. every new signup. Free-form text (sendWhatsAppMessage) is
+// silently rejected by Meta for cold recipients, which is why plain-text OTPs
+// never arrive. Meta requires the code in BOTH the body ({{1}}) and the OTP
+// button parameter (sub_type "url", index 0). The button/expiry/disclaimer are
+// defined on the template itself at creation time.
+export async function sendWhatsAppAuthCode(
+  to: string,
+  code: string,
+  templateName: string,
+  languageCode: string = process.env.WHATSAPP_TEMPLATE_LANG || "en"
+): Promise<WhatsAppSendResult> {
+  return sendWithRetry({
+    messaging_product: "whatsapp",
+    to,
+    type: "template",
+    template: {
+      name: templateName,
+      language: { code: languageCode },
+      components: [
+        { type: "body", parameters: [{ type: "text", text: code }] },
+        { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: code }] },
+      ],
+    },
+  });
+}
+
 // Ops alert to the founder's own WhatsApp (ALERT_PHONE env, digits with
 // country code). Best-effort: failures are logged, never thrown, and it is
 // only ever called ABOUT a problem — so it must not create recursion.

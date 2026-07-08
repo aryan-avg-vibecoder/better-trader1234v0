@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase";
-import { sendWhatsAppMessage } from "@/lib/whatsapp";
+import { sendWhatsAppMessage, sendWhatsAppAuthCode } from "@/lib/whatsapp";
 import {
   hashPassword,
   isValidEmail,
@@ -123,9 +123,16 @@ export async function POST(req: NextRequest) {
   }
   void supabase.rpc("prune_phone_verifications"); // best-effort GC
 
-  // Send the code. If it can't be delivered we can't prove ownership, so the
+  // Send the code. New signups have never messaged the business, so Meta blocks
+  // free-form text to them — the code MUST go through an approved authentication
+  // template (WHATSAPP_TEMPLATE_OTP). Free-form text is only kept as a fallback
+  // when no template is configured (local dev, or a recipient already inside the
+  // 24h service window). If it can't be delivered we can't prove ownership, so
   // signup does NOT proceed — the staged row is dropped and the user is told.
-  const send = await sendWhatsAppMessage(phone, otpText(code));
+  const otpTemplate = process.env.WHATSAPP_TEMPLATE_OTP;
+  const send = otpTemplate
+    ? await sendWhatsAppAuthCode(phone, code, otpTemplate)
+    : await sendWhatsAppMessage(phone, otpText(code));
   if (!send.ok) {
     await supabase.from("phone_verifications").delete().eq("phone", phone);
     console.warn("signup: OTP send failed", JSON.stringify(send.error)?.slice(0, 300));
