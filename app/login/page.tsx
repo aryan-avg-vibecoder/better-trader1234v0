@@ -55,10 +55,12 @@ export default function LoginPage() {
     <AuthShell>
       <div className="flex w-full max-w-md flex-col gap-5">
         <ModeSwitch active="login" />
-        <Card>
+        <Card className="border-border/70 bg-card/60 shadow-2xl shadow-black/30 backdrop-blur-md">
           <CardHeader>
-            <CardTitle className="text-2xl">Welcome back</CardTitle>
-            <CardDescription>Your journal is where you left it.</CardDescription>
+            <CardTitle className="font-display text-3xl font-normal">
+              Welcome <em className="text-gold">back.</em>
+            </CardTitle>
+            <CardDescription className="text-[15px]">Your journal is where you left it.</CardDescription>
           </CardHeader>
           <CardContent>
             <form onSubmit={handleSubmit} noValidate>

@@ -6,9 +6,15 @@ import type { NextConfig } from "next";
 // Next injects inline bootstrap/hydration scripts and shadcn's chart writes an
 // inline <style>; frame-ancestors 'none' is the clickjacking defence that
 // matters for the login and dashboard pages.
+// React dev mode needs eval() for stack reconstruction; production stays strict.
+const scriptSrc =
+  process.env.NODE_ENV === "development"
+    ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'"
+    : "script-src 'self' 'unsafe-inline'";
+
 const CSP = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline'",
+  scriptSrc,
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self'",

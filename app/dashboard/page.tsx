@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from "recharts";
@@ -163,25 +163,31 @@ export default function CustomerDashboard() {
   const router = useRouter();
   const [data, setData] = useState<JournalResponse | null>(null);
   const [failed, setFailed] = useState(false);
-
-  const load = useCallback(async () => {
-    const res = await fetch("/api/me/journal");
-    if (res.status === 401) {
-      router.replace("/login");
-      return;
-    }
-    if (!res.ok) {
-      setFailed(true);
-      return;
-    }
-    setData(await res.json());
-  }, [router]);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      const res = await fetch("/api/me/journal");
+      if (cancelled) return;
+      if (res.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      if (!res.ok) {
+        setFailed(true);
+        return;
+      }
+      const json = await res.json();
+      if (!cancelled) setData(json);
+    };
     load();
     const id = setInterval(load, 15000); // journal fills in live as they text the bot
-    return () => clearInterval(id);
-  }, [load]);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [router, reloadKey]);
 
   async function handleLogout() {
     await fetch("/api/auth/logout", { method: "POST" });
@@ -225,7 +231,7 @@ export default function CustomerDashboard() {
     return (
       <div className="flex min-h-dvh flex-col items-center justify-center gap-4 p-6">
         <p className="text-lg">Couldn&apos;t load your journal.</p>
-        <Button onClick={() => { setFailed(false); load(); }}>Retry</Button>
+        <Button onClick={() => { setFailed(false); setReloadKey((k) => k + 1); }}>Retry</Button>
       </div>
     );
   }

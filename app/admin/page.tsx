@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import Sidebar from "../components/Sidebar";
 import ChatPanel from "../components/ChatPanel";
 import JournalPanel from "../components/JournalPanel";
@@ -13,56 +13,52 @@ export default function DashboardPage() {
   const [trades, setTrades] = useState<TradeRow[]>([]);
   const [stats, setStats] = useState<JournalStats>(EMPTY_STATS);
 
-  const refreshConversations = useCallback(async () => {
-    const res = await fetch("/api/conversations");
-    if (!res.ok) return;
-    const data = await res.json();
-    setConversations(data.conversations ?? []);
-  }, []);
-
-  const refreshMessages = useCallback(async (id: string) => {
-    const res = await fetch(`/api/conversations/${id}/messages`);
-    if (!res.ok) return;
-    const data = await res.json();
-    setMessages(data.messages ?? []);
-  }, []);
-
-  const refreshTrades = useCallback(async (id: string) => {
-    const res = await fetch(`/api/conversations/${id}/trades`);
-    if (!res.ok) return;
-    const data = await res.json();
-    setTrades(data.trades ?? []);
-    setStats(data.stats ?? EMPTY_STATS);
-  }, []);
-
-  useEffect(() => {
-    refreshConversations();
-  }, [refreshConversations]);
-
   // Keep the sidebar live by polling the authenticated API. (The browser
   // Supabase client was removed: the public anon key must not be able to
   // read anything, so Realtime subscriptions are out.)
   useEffect(() => {
-    const id = setInterval(refreshConversations, 5000);
-    return () => clearInterval(id);
-  }, [refreshConversations]);
+    let cancelled = false;
+    const tick = async () => {
+      const res = await fetch("/api/conversations");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!cancelled) setConversations(data.conversations ?? []);
+    };
+    tick();
+    const id = setInterval(tick, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, []);
 
   useEffect(() => {
-    if (!selectedId) {
-      setMessages([]);
-      setTrades([]);
-      setStats(EMPTY_STATS);
-      return;
-    }
-    refreshMessages(selectedId);
-    refreshTrades(selectedId);
-
-    const id = setInterval(() => {
-      refreshMessages(selectedId);
-      refreshTrades(selectedId);
-    }, 4000);
-    return () => clearInterval(id);
-  }, [selectedId, refreshMessages, refreshTrades]);
+    if (!selectedId) return;
+    let cancelled = false;
+    const tick = async () => {
+      const [mRes, tRes] = await Promise.all([
+        fetch(`/api/conversations/${selectedId}/messages`),
+        fetch(`/api/conversations/${selectedId}/trades`),
+      ]);
+      if (mRes.ok) {
+        const data = await mRes.json();
+        if (!cancelled) setMessages(data.messages ?? []);
+      }
+      if (tRes.ok) {
+        const data = await tRes.json();
+        if (!cancelled) {
+          setTrades(data.trades ?? []);
+          setStats(data.stats ?? EMPTY_STATS);
+        }
+      }
+    };
+    tick();
+    const id = setInterval(tick, 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [selectedId]);
 
   const selectedConversation = conversations.find((c) => c.id === selectedId) ?? null;
 

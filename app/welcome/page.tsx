@@ -8,7 +8,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Logo } from "@/components/site/logo";
-import { PhoneMockup } from "@/components/site/phone-mockup";
+import { PhoneLive } from "@/components/site/phone-live";
+import { Tilt } from "@/components/site/fx/tilt";
 
 interface Me {
   name: string;
@@ -50,7 +51,7 @@ export default function WelcomePage() {
     <div className="min-h-dvh">
       <header className="border-b border-border/60">
         <div className="mx-auto flex h-16 w-full max-w-6xl items-center justify-between px-6">
-          <Logo />
+          <Logo intro />
           <span className="text-sm text-muted-foreground">Step 3 of 3 · Go live</span>
         </div>
       </header>
@@ -65,10 +66,12 @@ export default function WelcomePage() {
         ) : (
           <div className="flex flex-col gap-10">
             <div className="flex flex-col items-center gap-3 text-center">
-              <span className="flex size-14 items-center justify-center rounded-full bg-primary/15">
+              <span className="pulse-dot flex size-14 items-center justify-center rounded-full bg-primary/15">
                 <BadgeCheck className="size-7 text-primary" aria-hidden />
               </span>
-              <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">You&apos;re in{first ? `, ${first}` : ""}!</h1>
+              <h1 className="font-display text-4xl sm:text-5xl">
+                You&apos;re <em className="text-gold">in{first ? `, ${first}` : ""}.</em>
+              </h1>
               <p className="max-w-xl text-lg text-muted-foreground">
                 Your WhatsApp number is registered with the journal bot. Here&apos;s what happens next.
               </p>
@@ -154,24 +157,38 @@ export default function WelcomePage() {
               </div>
 
               <div className="hidden justify-center lg:flex">
-                <PhoneMockup
-                  messages={[
-                    {
-                      from: "bot",
-                      lines: [
-                        <span key="1">Hi {first || "trader"}! 👋 Welcome to <b>Better Trader</b> — your trading journal, right here on WhatsApp.</span>,
-                        <span key="2" className="text-muted-foreground">✅ Your number is registered ({me.broker}).</span>,
-                        <span key="3" className="text-muted-foreground">🆓 The service is free right now.</span>,
-                      ],
-                    },
-                    {
-                      from: "bot",
-                      lines: [
-                        <span key="1">Text me your first trade in plain language and I&apos;ll log it. Type /help anytime.</span>,
-                      ],
-                    },
-                  ]}
-                />
+                <Tilt>
+                  <PhoneLive
+                    items={[
+                      {
+                        from: "bot",
+                        time: "now",
+                        body: (
+                          <span className="flex flex-col gap-1">
+                            <span>
+                              Hi {first || "trader"}! 👋 Welcome to <b>Better Trader</b> — your
+                              trading journal, right here on WhatsApp.
+                            </span>
+                            <span className="text-muted-foreground">
+                              ✅ Your number is registered ({me.broker}).
+                            </span>
+                            <span className="text-muted-foreground">🆓 Free while in beta.</span>
+                          </span>
+                        ),
+                      },
+                      {
+                        from: "bot",
+                        time: "now",
+                        body: (
+                          <span>
+                            Text me your first trade in plain language and I&apos;ll log it. Type
+                            /help anytime.
+                          </span>
+                        ),
+                      },
+                    ]}
+                  />
+                </Tilt>
               </div>
             </div>
           </div>

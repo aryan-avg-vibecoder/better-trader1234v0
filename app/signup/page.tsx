@@ -143,12 +143,20 @@ export default function SignupPage() {
     <AuthShell>
       <div className="flex w-full max-w-md flex-col gap-5">
         <ModeSwitch active="signup" />
-        <Card>
+        <Card className="border-border/70 bg-card/60 shadow-2xl shadow-black/30 backdrop-blur-md">
           <CardHeader>
-            <CardTitle className="text-2xl">
-              {stage === "form" ? "Start your journal" : "Verify your WhatsApp"}
+            <CardTitle className="font-display text-3xl font-normal">
+              {stage === "form" ? (
+                <>
+                  Start your <em className="text-gold">journal.</em>
+                </>
+              ) : (
+                <>
+                  Verify your <em className="text-gold">WhatsApp.</em>
+                </>
+              )}
             </CardTitle>
-            <CardDescription>
+            <CardDescription className="text-[15px]">
               {stage === "form"
                 ? "Two minutes to connect. Free while in beta."
                 : "Enter the code we just sent you on WhatsApp."}
