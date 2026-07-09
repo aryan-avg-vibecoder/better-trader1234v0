@@ -149,6 +149,18 @@ Free-form text only delivers within 24h of the user's last message. The cron rou
 3. **Set the env vars** (Vercel → Settings → Environment Variables) once approved:
    `WHATSAPP_TEMPLATE_PREMARKET`, `WHATSAPP_TEMPLATE_POSTMARKET`, `WHATSAPP_TEMPLATE_SCORECARD`
    (exact template names), optional `WHATSAPP_TEMPLATE_LANG` (default `en`).
+4. **Signup OTP template (required for public signups):** new signups have never messaged the
+   bot, so the verification code CANNOT go out as free-form text — Meta rejects it. Create a
+   template in WhatsApp Manager → Message templates → category **Authentication**, name
+   `bt_otp`, language English, button type **Copy code**, code expiry **10 minutes** (matches
+   `OTP_TTL_MS`). Once approved, set `WHATSAPP_TEMPLATE_OTP=bt_otp` in Vercel and redeploy —
+   the signup route then sends the code via the template (`sendWhatsAppAuthCode`). While the
+   var is unset it falls back to free-form text (works only for allow-listed numbers inside
+   an open 24h window, i.e. dev testing).
+5. **Real number:** the project currently sends from Meta's shared **test number**
+   (`+1 555-076-6096`) which only delivers to ~5 allow-listed recipients. Public signups need
+   a real number registered in WhatsApp Manager (and the display-name review that comes with
+   it). After switching, update `WHATSAPP_PHONE_NUMBER_ID` and `WHATSAPP_BOT_NUMBER`.
 
 Unset vars = those users are counted in `skippedNoWindow` in the cron JSON and a warning is logged, so
 the gap is visible instead of silent. The scorecard template is a *re-engagement ping* — the trader's

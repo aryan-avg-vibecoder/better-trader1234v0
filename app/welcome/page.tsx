@@ -18,6 +18,7 @@ interface Me {
   plan: string;
   welcomeSent: boolean | null;
   botLinked: boolean;
+  botNumber: string | null;
 }
 
 function prettyPhone(p: string): string {
@@ -96,20 +97,37 @@ export default function WelcomePage() {
                       </div>
                     </div>
                     <div className="flex items-start gap-3.5">
-                      {me.welcomeSent ? (
+                      {me.botLinked || me.welcomeSent ? (
                         <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-primary" aria-hidden />
                       ) : (
                         <Clock3 className="mt-0.5 size-5 shrink-0 text-chart-3" aria-hidden />
                       )}
                       <div>
                         <p className="font-medium">
-                          {me.welcomeSent ? "The bot has texted you" : "Our bot will text you soon"}
+                          {me.botLinked
+                            ? "You're connected to the bot"
+                            : me.welcomeSent
+                              ? "The bot has texted you"
+                              : "Say hi to the bot to start"}
                         </p>
                         <p className="text-sm text-muted-foreground">
-                          {me.welcomeSent
-                            ? "Open WhatsApp — your welcome message is waiting. Reply to start journaling."
-                            : "Keep an eye on WhatsApp. As soon as the message lands, reply to start journaling."}
+                          {me.botLinked
+                            ? "You've already chatted with the bot — text a trade any time and it lands in your journal."
+                            : me.welcomeSent
+                              ? "Open WhatsApp — your welcome message is waiting. Reply to start journaling."
+                              : "WhatsApp only lets the bot message you after you text it first. Send a quick “hi” to the bot to open the chat."}
                         </p>
+                        {!me.botLinked && !me.welcomeSent && me.botNumber && (
+                          <Button asChild size="sm" className="mt-2.5">
+                            <a
+                              href={`https://wa.me/${me.botNumber}?text=hi`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              Open WhatsApp & say hi →
+                            </a>
+                          </Button>
+                        )}
                       </div>
                     </div>
                     <div className="flex items-start gap-3.5">
@@ -134,7 +152,7 @@ export default function WelcomePage() {
                   </CardHeader>
                   <CardContent className="flex flex-col gap-3">
                     <p className="text-sm text-muted-foreground">
-                      When the bot texts you, try replying with a real trade in plain language:
+                      Once you&apos;re chatting with the bot, send a real trade in plain language:
                     </p>
                     <p className="rounded-lg bg-muted/60 px-4 py-3 font-mono text-sm">
                       bought 2 lots nifty 24500 CE at 118, sold at 146. BO retest, followed plan

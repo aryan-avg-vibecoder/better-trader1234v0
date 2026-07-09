@@ -28,6 +28,10 @@ export async function GET() {
       // "bot linked" = the customer has texted the bot at least once
       botLinked: Boolean(row.last_user_msg_at),
       lastUserMsgAt: row.last_user_msg_at,
+      // WhatsApp can't deliver the bot's first message to a user who has never
+      // texted it (24h-window rule) — the welcome page needs the bot's number
+      // so the user can open the chat themselves. Digits with country code.
+      botNumber: process.env.WHATSAPP_BOT_NUMBER ?? null,
     },
   });
 }
