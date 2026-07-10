@@ -137,6 +137,23 @@ test("handleMessage: /help replies with journal positioning, logs nothing", asyn
   assert.equal(res.tradeToLog, undefined);
 });
 
+test("handleMessage: STOP pauses nudges, START resumes them", async () => {
+  const stop = await handleMessage("STOP", freshCtx());
+  assert.match(stop.reply, /off/i);
+  assert.equal(stop.memoryPatch.nudgesPaused, true);
+  assert.equal(stop.tradeToLog, undefined);
+
+  const paused = { memory: { onboarded: true, nudgesPaused: true }, pendingTrade: null, lastTrade: null };
+  const start = await handleMessage("start", paused);
+  assert.match(start.reply, /back on/i);
+  assert.equal(start.memoryPatch.nudgesPaused, false);
+});
+
+test("handleMessage: 'start' from a non-paused user is NOT the resume command", async () => {
+  const res = await handleMessage("/start", freshCtx());
+  assert.match(res.reply, /Better Trader/); // help text, not the resume reply
+});
+
 test("handleMessage: tips question gets the journal-only refusal", async () => {
   const res = await handleMessage("what's your view on nifty tomorrow?", freshCtx());
   assert.match(res.reply, /not a tips or market-view bot/);
@@ -172,7 +189,8 @@ test("handleMessage: stated P&L far from computed is logged but flagged", async 
   assert.match(res.reply, /differs from the computed one/);
   assert.equal(res.tradeToLog.stated_pnl, 15000);
   assert.equal(res.tradeToLog.final_pnl, 15000); // trader's figure wins
-  assert.equal(res.tradeToLog.computed_pnl, 4200);
+  // (210-150) * 2 lots * 30 (BANKNIFTY lot, Jan-2026 revision) = 3600
+  assert.equal(res.tradeToLog.computed_pnl, 3600);
 });
 
 test("handleMessage: stated loss vs computed profit flags a sign flip", async () => {

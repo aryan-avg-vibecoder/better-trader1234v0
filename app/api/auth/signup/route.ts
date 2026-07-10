@@ -56,6 +56,14 @@ export async function POST(req: NextRequest) {
   if (!isKnownBroker(broker)) return NextResponse.json({ error: "Please pick your broker." }, { status: 400 });
   if (password.length < 8)
     return NextResponse.json({ error: "Password needs at least 8 characters." }, { status: 400 });
+  // Documented WhatsApp opt-in (Meta business-messaging policy): nothing is
+  // staged and no code goes out unless the signup checkbox was ticked. The
+  // consent record itself is written onto the account at verify time.
+  if (body.whatsappOptIn !== true)
+    return NextResponse.json(
+      { error: "Please agree to receive WhatsApp messages — the journal works entirely over WhatsApp." },
+      { status: 400 }
+    );
 
   const supabase = supabaseAdmin();
 

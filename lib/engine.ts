@@ -4,13 +4,15 @@ import Anthropic from "@anthropic-ai/sdk";
 // Constants
 // ---------------------------------------------------------------------------
 
-// NSE/BSE lot sizes — the exchange revises these periodically (last checked
-// against the NSE circular in effect at build time). Re-verify before relying
-// on this for real money journaling.
+// NSE/BSE lot sizes — the exchange revises these periodically. Current values
+// are the NSE revision effective for contracts expiring January 2026 onward
+// (NIFTY 75→65, BANKNIFTY 35→30, FINNIFTY 65→60); SENSEX (BSE) unchanged at 20.
+// Re-verify against the latest NSE/BSE circular before relying on this for
+// real money journaling.
 export const LOT_SIZES: Record<string, number> = {
-  NIFTY: 75,
-  BANKNIFTY: 35,
-  FINNIFTY: 65,
+  NIFTY: 65,
+  BANKNIFTY: 30,
+  FINNIFTY: 60,
   SENSEX: 20,
 };
 
@@ -163,7 +165,7 @@ I log your options/futures trades from a plain WhatsApp message — I don't give
 
 I'll parse it, sanity-check the numbers against the market, and log it to your journal. If something looks off I'll ask before logging — reply *confirm* to log it anyway.
 
-Commands: */help* — this message.`;
+Commands: */help* — this message · *STOP* — pause nudges & scorecards · *START* — resume them.`;
 
 // ---------------------------------------------------------------------------
 // Small formatting / time helpers
@@ -1369,8 +1371,27 @@ function mergeTradeRecords(base: TradeRecord, add: TradeRecord): TradeRecord {
 
 export async function handleMessage(text: string, ctx: ConversationContext): Promise<EngineResult> {
   const trimmed = text.trim();
+  const lowerCmd = trimmed.toLowerCase();
 
-  if (trimmed.toLowerCase() === "/help" || trimmed.toLowerCase() === "/start") {
+  // WhatsApp-convention opt-out. The signup consent copy and /privacy promise
+  // "text STOP anytime" — the cron nudge routes skip anyone with nudgesPaused.
+  if (lowerCmd === "stop" || lowerCmd === "/stop" || lowerCmd === "stop nudges") {
+    return {
+      reply:
+        "Done — daily nudges and weekly scorecards are *off* for this number. 🔕\n" +
+        "Your journal still works: send a trade anytime to log it.\n" +
+        "Text *START* whenever you want nudges back.",
+      memoryPatch: { nudgesPaused: true, nudgesPausedAt: new Date().toISOString() },
+    };
+  }
+  if (ctx.memory?.nudgesPaused && (lowerCmd === "start" || lowerCmd === "resume")) {
+    return {
+      reply: "Nudges are back on 👍 You'll get the pre-market check-in, post-market debrief, and weekly scorecard again.",
+      memoryPatch: { nudgesPaused: false, nudgesPausedAt: null },
+    };
+  }
+
+  if (lowerCmd === "/help" || lowerCmd === "/start") {
     return { reply: HELP_TEXT };
   }
 

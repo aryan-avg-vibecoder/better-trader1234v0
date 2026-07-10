@@ -621,6 +621,12 @@ export default function LandingPage() {
               <a href="#pricing" className="transition-colors hover:text-foreground">
                 Pricing
               </a>
+              <Link href="/privacy" className="transition-colors hover:text-foreground">
+                Privacy
+              </Link>
+              <Link href="/terms" className="transition-colors hover:text-foreground">
+                Terms
+              </Link>
             </nav>
             <p className="font-mono text-[12px] text-muted-foreground/70">
               © 2026 Better Trader · Made in India 🇮🇳

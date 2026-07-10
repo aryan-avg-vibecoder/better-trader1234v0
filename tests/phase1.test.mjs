@@ -112,8 +112,8 @@ test("open: a bare exit price after the question logs the CLOSED trade", async (
   const res = await engine.handleMessage("146", ctx);
   assert.ok(res.tradeToLog, `expected a logged trade, got reply: ${res.reply}`);
   assert.equal(res.tradeToLog.exit, 146);
-  // (146-118) * 2 lots * 75 = 4200 — NIFTY lot size
-  assert.equal(res.tradeToLog.final_pnl, 4200);
+  // (146-118) * 2 lots * 65 = 3640 — NIFTY lot size (Jan-2026 revision)
+  assert.equal(res.tradeToLog.final_pnl, 3640);
 });
 
 test("close: detectCloseIntent matches references, skips complete new trades", () => {
@@ -136,7 +136,7 @@ test("close: 'sold those at 146' closes the open trade with P&L", async () => {
   assert.ok(res.tradeToUpdate, `expected close, got: ${res.reply}`);
   assert.equal(res.tradeToUpdate.id, "t1");
   assert.equal(res.tradeToUpdate.row.exit, 146);
-  assert.equal(res.tradeToUpdate.row.final_pnl, 4200);
+  assert.equal(res.tradeToUpdate.row.final_pnl, 3640);
   assert.match(res.reply, /Closed/);
 });
 
@@ -145,8 +145,8 @@ test("close: short open position closes on 'covered at', P&L sign inverted", asy
   const ctx = { ...BASE_CTX, openTrades: [{ id: "t2", row: shortRow }] };
   const res = await engine.handleMessage("covered at 51050", ctx);
   assert.ok(res.tradeToUpdate, `expected close, got: ${res.reply}`);
-  // (51050-51200) * 1 * 35 * -1 (short) = +5250
-  assert.equal(res.tradeToUpdate.row.final_pnl, 5250);
+  // (51050-51200) * 1 * 30 * -1 (short) = +4500 — BANKNIFTY lot (Jan-2026 revision)
+  assert.equal(res.tradeToUpdate.row.final_pnl, 4500);
 });
 
 test("close: two open trades and no contract named → asks which one", async () => {

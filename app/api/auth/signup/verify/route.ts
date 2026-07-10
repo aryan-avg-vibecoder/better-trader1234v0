@@ -123,6 +123,10 @@ export async function POST(req: NextRequest) {
     broker: staged.broker,
     plan: "free",
     signedUpAt: new Date().toISOString(),
+    // Durable record of the WhatsApp opt-in: the signup endpoint refuses to
+    // stage without the checkbox, and entering the OTP proves number
+    // ownership — so every account that reaches this line consented.
+    whatsappConsent: { optIn: true, at: new Date().toISOString(), source: "signup-form-v1" },
   };
 
   // Someone may have texted the bot from this number before signing up — attach

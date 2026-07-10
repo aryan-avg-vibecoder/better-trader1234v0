@@ -21,9 +21,13 @@ export async function GET(req: NextRequest) {
   const supabase = supabaseAdmin();
   const { data: conversations, error } = await supabase
     .from("conversations")
-    .select("id, phone, last_user_msg_at, mode")
+    .select("id, phone, last_user_msg_at, mode, nudges_paused:memory->nudgesPaused")
     .eq("mode", "agent");
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+
+  // Respect the STOP command — paused users get no proactive sends. This is
+  // the opt-out promised in the signup consent copy and /privacy.
+  const recipients = (conversations ?? []).filter((c) => c.nudges_paused !== true);
 
   const { startUtc, endUtc } = istDayRangeUtc();
 
@@ -35,7 +39,7 @@ export async function GET(req: NextRequest) {
   let sentViaTemplate = 0;
   let skippedNoWindow = 0;
   let failed = 0;
-  for (const convo of conversations ?? []) {
+  for (const convo of recipients) {
     if (withinTwentyFourHourWindow(convo.last_user_msg_at)) {
       const { data: trades } = await supabase
         .from("trades")

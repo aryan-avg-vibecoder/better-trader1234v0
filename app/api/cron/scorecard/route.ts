@@ -38,6 +38,12 @@ export async function GET(req: NextRequest) {
     .eq("mode", "agent");
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
 
+  // Respect the STOP command — paused users get no proactive sends. This is
+  // the opt-out promised in the signup consent copy and /privacy.
+  const recipients = (conversations ?? []).filter(
+    (c) => ((c.memory as Record<string, unknown>) ?? {}).nudgesPaused !== true
+  );
+
   const { startUtc, endUtc } = istWeekRangeUtc();
 
   // Outside the 24h window the scorecard itself can't go out as free text.
@@ -51,7 +57,7 @@ export async function GET(req: NextRequest) {
   let skippedNoTrades = 0;
   let skippedNoWindow = 0;
   let failed = 0;
-  for (const convo of conversations ?? []) {
+  for (const convo of recipients) {
     const { data: trades } = await supabase
       .from("trades")
       .select("*")

@@ -37,6 +37,7 @@ export default function SignupPage() {
   const [broker, setBroker] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [optIn, setOptIn] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -47,7 +48,7 @@ export default function SignupPage() {
   const [notice, setNotice] = useState<string | null>(null);
 
   function payload() {
-    return { name, email, phone, broker, password };
+    return { name, email, phone, broker, password, whatsappOptIn: optIn };
   }
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
@@ -56,6 +57,10 @@ export default function SignupPage() {
     setError(null);
     if (!broker) {
       setError("Please pick your broker.");
+      return;
+    }
+    if (!optIn) {
+      setError("Please tick the WhatsApp box — the journal works entirely over WhatsApp, so we need your OK to message you there.");
       return;
     }
     setPending(true);
@@ -256,10 +261,39 @@ export default function SignupPage() {
                       </InputGroupAddon>
                     </InputGroup>
                   </Field>
+                  <Field>
+                    <label htmlFor="whatsapp-opt-in" className="flex items-start gap-3 text-sm leading-relaxed text-muted-foreground">
+                      <input
+                        id="whatsapp-opt-in"
+                        type="checkbox"
+                        checked={optIn}
+                        onChange={(e) => setOptIn(e.target.checked)}
+                        required
+                        className="mt-0.5 size-4 shrink-0 accent-primary"
+                      />
+                      <span>
+                        I agree to receive messages from Better Trader on WhatsApp at this number —
+                        verification codes, replies to my trades, daily journal check-ins, and my weekly
+                        scorecard. I can text <span className="font-medium text-foreground">STOP</span> anytime to
+                        pause them.
+                      </span>
+                    </label>
+                  </Field>
                   <Button type="submit" size="lg" disabled={pending} className="w-full">
                     {pending && <Spinner data-icon="inline-start" />}
                     {pending ? "Sending code…" : "Send WhatsApp code →"}
                   </Button>
+                  <p className="text-center text-xs leading-relaxed text-muted-foreground">
+                    By creating an account you agree to our{" "}
+                    <Link href="/terms" className="underline underline-offset-2 hover:text-foreground">
+                      Terms of Service
+                    </Link>{" "}
+                    and{" "}
+                    <Link href="/privacy" className="underline underline-offset-2 hover:text-foreground">
+                      Privacy Policy
+                    </Link>
+                    .
+                  </p>
                 </FieldGroup>
               </form>
             ) : (

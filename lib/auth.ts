@@ -23,6 +23,9 @@ export interface AccountRecord {
   plan: string;
   signedUpAt: string;
   welcomeSend?: { ok: boolean; at: string; error?: string };
+  // WhatsApp opt-in proof (Meta policy): checkbox on the signup form, then
+  // OTP entry proving the number. Kept per-account for review/audit.
+  whatsappConsent?: { optIn: boolean; at: string; source: string };
 }
 
 export interface SessionPayload {
